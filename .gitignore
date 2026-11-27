@@ -1,0 +1,24 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+*.tsbuildinfo
+
+# Test & coverage
+coverage/
+
+# Local workflow artifacts
+.dev-flow/
+
+# Environment & secrets
+.env
+.env.*
+*.pem
+*.key
+credentials.*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.idea/

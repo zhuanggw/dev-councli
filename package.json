@@ -1,0 +1,33 @@
+{
+  "name": "dev-council",
+  "version": "0.1.0",
+  "description": "Subscription-first multi-model design & code review CLI for Vue/Python/Go SaaS workflows",
+  "type": "module",
+  "bin": {
+    "council": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "skills",
+    "templates",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "commander": "^14.0.3",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12"
+  }
+}

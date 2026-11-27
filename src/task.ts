@@ -1,0 +1,229 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  getDevFlowDir,
+  getTaskDir,
+  getTaskManifestPath,
+} from './paths.js';
+import {
+  TASK_ARTIFACTS,
+  type TaskAssumption,
+  type TaskManifest,
+  type TaskStage,
+  type WorkspaceInfo,
+} from './types.js';
+import { ensureWorkspaceGitExcludes } from './workspace.js';
+
+/**
+ * Normalizes a human task name into a safe directory slug under `.dev-flow/<task>/`.
+ * Preserves Unicode letters/digits (including Chinese characters), `-`, and `_`,
+ * while blocking path traversal (`..`) and filesystem-reserved characters.
+ */
+export function sanitizeTaskId(rawTaskName: string): string {
+  const trimmed = rawTaskName.trim();
+  if (!trimmed) {
+    throw new Error('Task name cannot be empty.');
+  }
+  if (trimmed === '.' || trimmed === '..' || trimmed.includes('..')) {
+    throw new Error(`Invalid task name "${rawTaskName}": path traversal segments are not allowed.`);
+  }
+
+  const normalized = trimmed
+    .replace(/[/\\:*?"<>|]+/g, '-')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+
+  if (!normalized || normalized === '.' || normalized === '..') {
+    throw new Error(`Invalid task name "${rawTaskName}".`);
+  }
+
+  return normalized;
+}
+
+export interface CreateTaskOptions {
+  title?: string;
+  description?: string;
+}
+
+/**
+ * Initializes or loads `.dev-flow/<task>/` inside the workspace root.
+ * Ensures `.git/info/exclude` is written across all repositories BEFORE creating `.dev-flow/`.
+ */
+export function ensureTask(
+  workspace: WorkspaceInfo,
+  rawTaskName: string,
+  options?: CreateTaskOptions,
+): TaskManifest {
+  const taskId = sanitizeTaskId(rawTaskName);
+  ensureWorkspaceGitExcludes(workspace);
+
+  const existing = loadTask(workspace.rootDir, taskId);
+  if (existing) {
+    return existing;
+  }
+
+  const taskDir = getTaskDir(workspace.rootDir, taskId);
+  fs.mkdirSync(taskDir, { recursive: true });
+
+  const now = new Date().toISOString();
+  const manifest: TaskManifest = {
+    id: taskId,
+    title: options?.title?.trim() || rawTaskName.trim(),
+    ...(options?.description ? { description: options.description } : {}),
+    stage: 'init',
+    workspaceMode: workspace.mode,
+    workspaceRoot: workspace.rootDir,
+    repos: workspace.repos.map((r) => ({
+      id: r.id,
+      name: r.name,
+      role: r.role,
+      stack: r.stack,
+      path: r.path,
+    })),
+    fatalContradiction: false,
+    assumptions: [],
+    artifacts: {},
+    createdAt: now,
+    updatedAt: now,
+  };
+
+  saveTask(workspace.rootDir, manifest);
+  return manifest;
+}
+
+export function loadTask(workspaceRoot: string, rawTaskName: string): TaskManifest | null {
+  const taskId = sanitizeTaskId(rawTaskName);
+  const manifestPath = getTaskManifestPath(workspaceRoot, taskId);
+  if (!fs.existsSync(manifestPath)) {
+    return null;
+  }
+  const content = fs.readFileSync(manifestPath, 'utf8');
+  return JSON.parse(content) as TaskManifest;
+}
+
+export function saveTask(workspaceRoot: string, manifest: TaskManifest): string {
+  const taskId = sanitizeTaskId(manifest.id);
+  const taskDir = getTaskDir(workspaceRoot, taskId);
+  fs.mkdirSync(taskDir, { recursive: true });
+
+  manifest.updatedAt = new Date().toISOString();
+  const manifestPath = getTaskManifestPath(workspaceRoot, taskId);
+  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  return manifestPath;
+}
+
+export function updateTask(
+  workspaceRoot: string,
+  rawTaskName: string,
+  patch: {
+    stage?: TaskStage;
+    fatalContradiction?: boolean;
+    fatalReason?: string;
+    assumptions?: TaskAssumption[];
+    artifacts?: Record<string, string>;
+    title?: string;
+    description?: string;
+  },
+): TaskManifest {
+  const existing = loadTask(workspaceRoot, rawTaskName);
+  if (!existing) {
+    throw new Error(`Task "${rawTaskName}" does not exist under ${getDevFlowDir(workspaceRoot)}.`);
+  }
+
+  const updated: TaskManifest = {
+    ...existing,
+    ...(patch.title !== undefined ? { title: patch.title } : {}),
+    ...(patch.description !== undefined ? { description: patch.description } : {}),
+    ...(patch.stage !== undefined ? { stage: patch.stage } : {}),
+    ...(patch.fatalContradiction !== undefined
+      ? { fatalContradiction: patch.fatalContradiction }
+      : {}),
+    ...(patch.fatalReason !== undefined ? { fatalReason: patch.fatalReason } : {}),
+    ...(patch.assumptions !== undefined ? { assumptions: patch.assumptions } : {}),
+    artifacts: {
+      ...existing.artifacts,
+      ...(patch.artifacts ?? {}),
+    },
+    updatedAt: new Date().toISOString(),
+  };
+
+  saveTask(workspaceRoot, updated);
+  return updated;
+}
+
+export function getTaskArtifactPath(
+  workspaceRoot: string,
+  rawTaskName: string,
+  artifactFilename: string,
+): string {
+  const taskId = sanitizeTaskId(rawTaskName);
+  if (artifactFilename.includes('..') || path.isAbsolute(artifactFilename)) {
+    throw new Error(`Invalid artifact filename "${artifactFilename}".`);
+  }
+  return path.join(getTaskDir(workspaceRoot, taskId), artifactFilename);
+}
+
+/**
+ * Writes Stage 0 clarification decisions to `.dev-flow/<task>/decisions.md`
+ * and updates `task.json` metadata.
+ */
+export function writeDecisions(
+  workspace: WorkspaceInfo,
+  rawTaskName: string,
+  markdownContent: string,
+): { filePath: string; manifest: TaskManifest } {
+  const manifest = ensureTask(workspace, rawTaskName);
+  const filePath = getTaskArtifactPath(workspace.rootDir, manifest.id, TASK_ARTIFACTS.decisions);
+  fs.writeFileSync(
+    filePath,
+    markdownContent.endsWith('\n') ? markdownContent : `${markdownContent}\n`,
+    'utf8',
+  );
+
+  const updated = updateTask(workspace.rootDir, manifest.id, {
+    stage: manifest.stage === 'init' ? 'decisions' : manifest.stage,
+    artifacts: {
+      decisions: TASK_ARTIFACTS.decisions,
+    },
+  });
+
+  return { filePath, manifest: updated };
+}
+
+export function readDecisions(workspaceRoot: string, rawTaskName: string): string | null {
+  const filePath = getTaskArtifactPath(workspaceRoot, rawTaskName, TASK_ARTIFACTS.decisions);
+  if (!fs.existsSync(filePath)) {
+    return null;
+  }
+  return fs.readFileSync(filePath, 'utf8');
+}
+
+export function listTasks(workspaceRoot: string): TaskManifest[] {
+  const devFlowDir = getDevFlowDir(workspaceRoot);
+  if (!fs.existsSync(devFlowDir)) {
+    return [];
+  }
+
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(devFlowDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+
+  const manifests: TaskManifest[] = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const manifestPath = path.join(devFlowDir, entry.name, 'task.json');
+    if (!fs.existsSync(manifestPath)) continue;
+    try {
+      const parsed = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as TaskManifest;
+      manifests.push(parsed);
+    } catch {
+      // Skip malformed task folders
+    }
+  }
+
+  return manifests.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+}
