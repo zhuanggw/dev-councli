@@ -156,3 +156,147 @@ export interface TaskManifest {
   createdAt: string;
   updatedAt: string;
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 2: Smart Context Pack
+// ---------------------------------------------------------------------------
+
+export type RiskTag = 'DB_MIGRATION' | 'CONTRACT/PROTO' | 'AUTH/TENANT';
+
+export type FileChangeStatus = 'added' | 'modified' | 'deleted' | 'renamed' | 'untracked';
+
+export type DiffFileKind = 'normal' | 'generated' | 'binary';
+
+export type ExcludedFileReason =
+  | 'sensitive'
+  | 'lockfile'
+  | 'build-cache'
+  | 'workflow-artifact';
+
+export interface ExcludedFileEntry {
+  repoId: string;
+  repoName: string;
+  path: string;
+  reason: ExcludedFileReason;
+}
+
+export interface PackedDiffFile {
+  repoId: string;
+  repoName: string;
+  repoRole: RepoRole;
+  repoPath: string;
+  path: string;
+  oldPath?: string;
+  status: FileChangeStatus;
+  kind: DiffFileKind;
+  riskTags: RiskTag[];
+  additions: number;
+  deletions: number;
+  diff: string;
+  inlineContext?: string;
+  truncated?: boolean;
+  redactedSecretsCount: number;
+}
+
+export interface ContextPackOptions {
+  /** Optional Git base ref (e.g. `main`, `HEAD~1`). Defaults to working tree vs `HEAD`. */
+  baseRef?: string;
+  /** Total character budget for the rendered context pack (default: 120000). */
+  budgetChars?: number;
+  /** Extra surrounding lines around diff hunks for inline context (default: 20). */
+  inlineContextLines?: number;
+  /** Files with <= this many lines are inlined completely instead of windowed (default: 160). */
+  fullFileMaxLines?: number;
+  /** Include untracked non-ignored files (default: true). */
+  includeUntracked?: boolean;
+}
+
+export interface ContextPackStats {
+  totalReposScanned: number;
+  includedFiles: number;
+  highRiskFiles: number;
+  generatedSummaries: number;
+  excludedFiles: number;
+  excludedSensitive: number;
+  excludedLockfiles: number;
+  excludedBuildCache: number;
+  redactedSecrets: number;
+  totalChars: number;
+  budgetChars: number;
+  truncated: boolean;
+}
+
+export interface ContextPack {
+  workspaceMode: WorkspaceMode;
+  workspaceRoot: string;
+  baseRef?: string;
+  generatedAt: string;
+  warnings: string[];
+  files: PackedDiffFile[];
+  excluded: ExcludedFileEntry[];
+  stats: ContextPackStats;
+  markdown: string;
+}
+
+// ---------------------------------------------------------------------------
+// Milestone 2: Incremental Fast Gates
+// ---------------------------------------------------------------------------
+
+export type GateStatus = 'passed' | 'failed' | 'skipped';
+
+export type GateLanguage = 'python' | 'go' | 'vue' | 'js-ts' | 'custom';
+
+export interface GateResult {
+  repoId: string;
+  repoName: string;
+  repoPath: string;
+  language: GateLanguage;
+  tool: string;
+  command: string;
+  files: string[];
+  status: GateStatus;
+  durationMs: number;
+  exitCode: number | null;
+  stdout: string;
+  stderr: string;
+  summary: string;
+}
+
+export interface CustomGateConfig {
+  name: string;
+  /** Shell command template. Supports `{files}` and `{packages}` placeholders. */
+  command: string;
+  /** Optional repo name/id filter (runs on matching repo only). */
+  repo?: string;
+  /** Optional repo stack filter. */
+  stack?: TechStack;
+  /** Optional file extension filter (e.g. `['.py']`); gate skips if no changed files match. */
+  extensions?: string[];
+  timeoutSec?: number;
+}
+
+export interface ProjectGatesConfig {
+  disableBuiltin?: GateLanguage[];
+  customGates?: CustomGateConfig[];
+}
+
+export interface FastGatesOptions {
+  /** Skip all static checks immediately (`--skip-gates`). */
+  skipGates?: boolean;
+  /** Optional base Git ref for determining changed files. */
+  baseRef?: string;
+  /** Per-gate timeout in seconds (default: 30). */
+  timeoutSec?: number;
+  /** Optional programmatic custom gates merged with `.dev-council.yaml`. */
+  customGates?: CustomGateConfig[];
+  /** Override Python tool selection for deterministic testing (`auto` | `ruff` | `py_compile`). */
+  pythonTool?: 'auto' | 'ruff' | 'py_compile';
+}
+
+export interface FastGatesReport {
+  skipped: boolean;
+  passed: boolean;
+  durationMs: number;
+  results: GateResult[];
+  summary: string;
+}
