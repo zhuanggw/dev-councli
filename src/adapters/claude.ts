@@ -100,6 +100,18 @@ function unwrapClaudeEnvelopeRecord(
   };
 }
 
+function tryParseJsonObject(raw: string): Record<string, unknown> | null {
+  if (!raw.startsWith('{') || !raw.endsWith('}')) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function parseClaudeOutput(
   stdout: string,
   stderr = '',
@@ -108,21 +120,13 @@ export function parseClaudeOutput(
   const trimmed = stdout.trim();
 
   if (trimmed.length > 0) {
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (isPlainObject(parsed) && isClaudeEnvelopeObject(parsed)) {
-          const result = unwrapClaudeEnvelopeRecord(parsed, stderr);
-          if (exitCode !== 0) {
-            throw new Error(`[claude:EXIT_${exitCode}] ${stderr.trim() || result.content}`);
-          }
-          return result;
-        }
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith('[claude:')) {
-          throw err;
-        }
+    const directObj = tryParseJsonObject(trimmed);
+    if (directObj && isClaudeEnvelopeObject(directObj)) {
+      const result = unwrapClaudeEnvelopeRecord(directObj, stderr);
+      if (exitCode !== 0) {
+        throw new Error(`[claude:EXIT_${exitCode}] ${stderr.trim() || result.content}`);
       }
+      return result;
     }
 
     // Also handle NDJSON (`stream-json`) or multi-line JSON envelopes
@@ -131,21 +135,13 @@ export function parseClaudeOutput(
       .map((line) => line.trim())
       .filter(Boolean);
     for (let i = lines.length - 1; i >= 0; i -= 1) {
-      const line = lines[i]!;
-      if (!line.startsWith('{') || !line.endsWith('}')) continue;
-      try {
-        const obj = JSON.parse(line) as unknown;
-        if (isPlainObject(obj) && isClaudeEnvelopeObject(obj)) {
-          const unwrapped = unwrapClaudeEnvelopeRecord(obj, stderr);
-          if (exitCode !== 0) {
-            throw new Error(`[claude:EXIT_${exitCode}] ${stderr.trim() || unwrapped.content}`);
-          }
-          return unwrapped;
+      const obj = tryParseJsonObject(lines[i]!);
+      if (obj && isClaudeEnvelopeObject(obj)) {
+        const unwrapped = unwrapClaudeEnvelopeRecord(obj, stderr);
+        if (exitCode !== 0) {
+          throw new Error(`[claude:EXIT_${exitCode}] ${stderr.trim() || unwrapped.content}`);
         }
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith('[claude:')) {
-          throw err;
-        }
+        return unwrapped;
       }
     }
   }
@@ -156,7 +152,7 @@ export function parseClaudeOutput(
   }
 
   if (!trimmed) {
-    throw new Error('Claude Code CLI (`claude`) produced empty stdout.');
+    throw new Error('[claude:EMPTY] Claude Code CLI (`claude`) produced empty stdout.');
   }
 
   return { content: trimmed };

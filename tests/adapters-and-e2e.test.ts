@@ -7,7 +7,10 @@ import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { unwrapAgyOutput } from '../src/adapters/agy.js';
 import { executeReadOnlyToolCall } from '../src/adapters/api.js';
+import { parseClaudeOutput } from '../src/adapters/claude.js';
+import { parseCursorOutput } from '../src/adapters/cursor.js';
 import {
+  classifyRetryableError,
   DEV_COUNCIL_CHILD_ENV,
   DirtyWriteViolationError,
   invokeModel,
@@ -376,7 +379,7 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
     expect(agyLog.args).toEqual(
       expect.arrayContaining(['-p', '--mode', 'plan', '--output-format', 'json', '--model', 'neon']),
     );
-    expect(agyLog.protectCreditsEnv).toBe('1');
+    expect(agyLog.protectCreditsEnv).toBeNull();
 
     const cursorLog = logs.find((l) => l.cli === 'cursor')!;
     expect(cursorLog.args).toEqual(
@@ -401,7 +404,7 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
       ]),
     );
 
-    // Verify `agy` stream-json NDJSON & error-envelope edge cases
+    // Verify `agy` stream-json NDJSON, error-envelope, and empty-envelope edge cases across adapters
     const streamOut = [
       JSON.stringify({ event: 'init', conversation_id: 'c-1' }),
       JSON.stringify({
@@ -418,6 +421,25 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
         1,
       ),
     ).toThrow(/429 model_capacity_exhausted/);
+
+    // Empty-response envelopes must NEVER be swallowed and returned as raw JSON
+    expect(() =>
+      unwrapAgyOutput(JSON.stringify({ status: 'SUCCESS', response: '' }), '', 0),
+    ).toThrow(/empty response/);
+    expect(() =>
+      parseClaudeOutput(
+        JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '' }),
+        '',
+        0,
+      ),
+    ).toThrow(/empty result/);
+    expect(() =>
+      parseCursorOutput(
+        JSON.stringify({ type: 'result', subtype: 'success', result: '   ' }),
+        '',
+        0,
+      ),
+    ).toThrow(/empty result/);
   });
 
   it('prevents recursive council invocation when DEV_COUNCIL_CHILD=1 is set', async () => {
@@ -529,6 +551,16 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
       }),
     ).rejects.toThrow(/authentication_failed/);
     expect(permRetries).toHaveLength(0);
+
+    // Upstream 429 message containing the word "TIMEOUT" must still be classified as retryable,
+    // whereas internal `[agy:TIMEOUT]` markers are non-retryable
+    expect(
+      classifyRetryableError(new Error('HTTP 429: upstream gateway TIMEOUT while at capacity'))
+        .retryable,
+    ).toBe(true);
+    expect(classifyRetryableError(new Error('[agy:TIMEOUT] Model timed out')).retryable).toBe(
+      false,
+    );
   });
 
   it('registers spawned CLI subprocesses and terminates the entire child + grandchild process tree on timeout or abort', async () => {
@@ -615,7 +647,7 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
     expect(getTrackedChildPids()).toHaveLength(0);
   });
 
-  it('detects dirty writes via git status + git diff / file hash auditing, including secondary overwrites of ALREADY-MODIFIED and ALREADY-UNTRACKED files', async () => {
+  it('detects dirty writes via git status + git diff / file hash auditing, including secondary overwrites of ALREADY-MODIFIED, ALREADY-UNTRACKED, and crashing runs', async () => {
     // Simulate Stage 6 reality: developer ALREADY modified a tracked file and added an untracked file before review!
     const modifiedTrackedPath = path.join(repoDir, 'src/tenant-service.ts');
     const untrackedDraftPath = path.join(repoDir, 'src/new-feature.ts');
@@ -650,6 +682,14 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
             'export const draftVersion = 999; // rogue edit\\n',
             'utf8'
           );
+        } else if (mode === 'mutate-and-crash') {
+          fs.writeFileSync(
+            path.join(process.cwd(), 'src/rogue-crash.txt'),
+            'leftover dirty file before crash\\n',
+            'utf8'
+          );
+          process.stderr.write('CLI crashed unexpectedly\\n');
+          process.exit(2);
         }
         process.stdout.write('Review completed.\\n');
       `,
@@ -704,6 +744,19 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
         env: { ...baseEnv, ROGUE_MODE: 'overwrite-untracked' },
       }),
     ).rejects.toBeInstanceOf(DirtyWriteViolationError);
+
+    // 4. Rogue CLI writes a file AND crashes with non-zero exit -> failure path STILL audits and surfaces `[DIRTY_WRITE_DETECTED]`!
+    await expect(
+      invokeModel({
+        modelId: 'cursor-sonnet',
+        prompt: 'Audit code with crash',
+        cwd: repoDir,
+        workspace,
+        config,
+        maxRetries: 0,
+        env: { ...baseEnv, ROGUE_MODE: 'mutate-and-crash' },
+      }),
+    ).rejects.toThrow(/\[DIRTY_WRITE_DETECTED\].*src\/rogue-crash\.txt/s);
   });
 
   it('enforces bounded concurrency, preserves healthy peer outputs on single-model failure, and supports --only <model> retry', async () => {
@@ -831,6 +884,8 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
     fs.writeFileSync(path.join(repoDir, '.env.production'), 'STRIPE_KEY=live_secret\n', 'utf8');
     fs.mkdirSync(path.join(repoDir, 'certs'), { recursive: true });
     fs.writeFileSync(path.join(repoDir, 'certs/private.pem'), 'PRIVATE_CERT_DATA\n', 'utf8');
+    fs.mkdirSync(path.join(repoDir, 'private-keys'), { recursive: true });
+    fs.writeFileSync(path.join(repoDir, 'private-keys/prod-key.txt'), 'RAW_KEY_MATERIAL\n', 'utf8');
     fs.writeFileSync(path.join(repoDir, 'credentials.json'), '{"password":"leaked"}\n', 'utf8');
     fs.writeFileSync(path.join(repoDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf8');
     fs.writeFileSync(
@@ -838,6 +893,9 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
       [
         'export const SAFE_TENANT_HEADER = "x-tenant-id";',
         'const accidentalKey = "sk-live-1234567890abcdefghijklmnopqrstuv";',
+        'const pem = `-----BEGIN RSA PRIVATE KEY-----',
+        'MIIEpAIBAAKCAQEA_MIDDLE_PEM_SECRET_LINE',
+        '-----END RSA PRIVATE KEY-----`;',
       ].join('\n') + '\n',
       'utf8',
     );
@@ -867,6 +925,10 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
         .output,
     ).toContain('[ACCESS_DENIED]');
     expect(
+      executeReadOnlyToolCall('glob_files', { path: 'private-keys' }, { cwd: repoDir, workspace })
+        .output,
+    ).toContain('[ACCESS_DENIED]');
+    expect(
       executeReadOnlyToolCall('read_file', { path: 'credentials.json' }, { cwd: repoDir, workspace })
         .output,
     ).toContain('[ACCESS_DENIED]');
@@ -889,6 +951,22 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
       executeReadOnlyToolCall('write_file', { path: 'src/hack.ts' }, { cwd: repoDir, workspace })
         .output,
     ).toContain('[ACCESS_DENIED]');
+
+    // Multi-line PEM middle line must NEVER be grep-able or leaked (redacted as whole file before line split!)
+    expect(
+      executeReadOnlyToolCall(
+        'grep_text',
+        { pattern: 'MIIEpAIBAAKCAQEA_MIDDLE_PEM_SECRET_LINE' },
+        { cwd: repoDir, workspace },
+      ).output,
+    ).toContain('No matches found');
+    expect(
+      executeReadOnlyToolCall(
+        'grep_text',
+        { pattern: '(a+)+', is_regex: true },
+        { cwd: repoDir, workspace },
+      ).output,
+    ).toContain('[TOOL_ERROR]');
 
     if (symlinksCreated) {
       expect(
@@ -971,11 +1049,15 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
     });
 
     // 2. End-to-end Anthropic + Gemini + Turn-Limit enforcement server
+    // Explicitly enforces real provider protocol: whenever `tool_use` / `functionCall` history exists,
+    // `tools` MUST still be defined even on the final `tool_choice: none` / `mode: NONE` synthesis turn!
     const multiProviderServer = await startMockHttpServer((idx, req, res) => {
       if (req.url.includes('/v1/messages')) {
         expect(req.headers['x-api-key']).toBe('test-anthropic-key');
-        const messages = req.body.messages as Array<Record<string, unknown>>;
-        if (messages.length === 1) {
+        expect(Array.isArray(req.body.tools) && req.body.tools.length > 0).toBe(true);
+
+        const toolChoice = req.body.tool_choice as { type?: string } | undefined;
+        if (toolChoice?.type !== 'none') {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
@@ -1004,9 +1086,15 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
 
       if (req.url.includes(':generateContent')) {
         expect(req.headers['x-goog-api-key']).toBe('test-gemini-key');
-        const hasTools = Array.isArray(req.body.tools) && req.body.tools.length > 0;
-        // Always try to call a tool whenever tools are offered, testing `maxToolTurns: 2` cap!
-        if (hasTools) {
+        expect(Array.isArray(req.body.tools) && req.body.tools.length > 0).toBe(true);
+
+        const toolCfg = req.body.toolConfig as
+          | { functionCallingConfig?: { mode?: string } }
+          | undefined;
+        const isDisabledTurn = toolCfg?.functionCallingConfig?.mode === 'NONE';
+
+        // Always call a tool until `mode: 'NONE'` forces final synthesis after `maxToolTurns: 2`!
+        if (!isDisabledTurn) {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
@@ -1017,6 +1105,7 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
                     parts: [
                       {
                         functionCall: {
+                          id: 'fc_gemini_1',
                           name: 'glob_files',
                           args: { pattern: 'src/**/*.ts' },
                         },
@@ -1031,7 +1120,12 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
           return;
         }
 
-        // Final synthesis turn (tools omitted because `maxToolTurns` reached!)
+        // Verify `functionResponse.id` was echoed back on the history parts
+        const contents = req.body.contents as Array<{ parts?: Array<Record<string, unknown>> }>;
+        const lastUserParts = contents[contents.length - 1]?.parts ?? [];
+        const fnResp = lastUserParts[0]?.functionResponse as { id?: string } | undefined;
+        expect(fnResp?.id).toBe('fc_gemini_1');
+
         res.writeHead(200, { 'Content-Type': 'application/json' });
         res.end(
           JSON.stringify({
@@ -1078,17 +1172,19 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
         .map((m) => String(m.content));
       const combinedToolPayload = toolOutputs.join('\n');
 
-      // `.env`, `private.pem`, `credentials.json`, `pnpm-lock.yaml` must NEVER appear in glob/read outputs
+      // `.env`, `private.pem`, `credentials.json`, `pnpm-lock.yaml`, `MIIEpAIB...` must NEVER appear
       expect(combinedToolPayload).not.toContain('supersecret');
       expect(combinedToolPayload).not.toContain('PRIVATE_CERT_DATA');
       expect(combinedToolPayload).not.toContain('pnpm-lock.yaml');
+      expect(combinedToolPayload).not.toContain('MIIEpAIBAAKCAQEA_MIDDLE_PEM_SECRET_LINE');
+      expect(combinedToolPayload).toContain('[REDACTED_PRIVATE_KEY]');
       // Accidental `sk-live-...` in `src/config-loader.ts` MUST be scrubbed in both grep and read_file!
       expect(combinedToolPayload).not.toContain('sk-live-1234567890abcdefghijklmnopqrstuv');
       expect(combinedToolPayload).toContain('[REDACTED_SECRET_KEY]');
       expect(combinedToolPayload).toContain('SAFE_TENANT_HEADER');
       expect(combinedToolPayload).toContain('[ACCESS_DENIED]');
 
-      // Anthropic API run
+      // Anthropic API run (with `maxToolTurns: 1` so turn 2 exercises `tool_choice: { type: 'none' }` + `tools` preserved!)
       config.models['api-anthropic']!.baseUrlEnv = 'ANTHROPIC_BASE_URL';
       const anthropicRes = await invokeModel({
         modelId: 'api-anthropic',
@@ -1096,6 +1192,7 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
         cwd: repoDir,
         workspace,
         config,
+        maxToolTurns: 1,
         env: {
           ANTHROPIC_API_KEY: 'test-anthropic-key',
           ANTHROPIC_BASE_URL: multiProviderServer.baseUrl,

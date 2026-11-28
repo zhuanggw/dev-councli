@@ -154,32 +154,43 @@ export function assertNotRecursiveChild(env: NodeJS.ProcessEnv = process.env): v
   }
 }
 
+function isSameOrSubdir(candidate: string, parent: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(candidate));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
 /**
  * Writes the full prompt to a temporary UTF-8 file so CLI adapters receive a compact
  * pointer instruction on `argv` instead of hitting OS `ARG_MAX` / Windows 32KB command-line limits.
  *
- * Uses `<cwd>/.dev-flow/.tmp/` when `.dev-flow/` is already initialized in the workspace
- * (avoiding cross-directory read denials in headless CLIs while staying git-excluded),
+ * Uses `<cwd>/.dev-flow/.tmp/` (or `workspace.devFlowDir/.tmp/` when `cwd` is inside `workspace.rootDir`)
+ * when `.dev-flow/` is already initialized (avoiding cross-directory read denials while staying git-excluded),
  * otherwise falls back cleanly to `os.tmpdir()`.
  */
 export function createTempPromptPayload(
   rawPrompt: string,
   cwd: string,
+  workspace?: WorkspaceInfo,
 ): CliPromptPayload & { cleanup: () => void } {
-  const devFlowDir = path.join(cwd, DEV_FLOW_DIR_NAME);
-  let tempDir: string;
+  const candidates: string[] = [path.join(cwd, DEV_FLOW_DIR_NAME)];
+  if (workspace?.devFlowDir && isSameOrSubdir(cwd, workspace.rootDir)) {
+    candidates.push(workspace.devFlowDir);
+  }
+
+  let tempDir = os.tmpdir();
   let createdInsideDevFlow = false;
 
-  try {
-    if (fs.existsSync(devFlowDir) && fs.statSync(devFlowDir).isDirectory()) {
-      tempDir = path.join(devFlowDir, '.tmp');
-      fs.mkdirSync(tempDir, { recursive: true });
-      createdInsideDevFlow = true;
-    } else {
-      tempDir = os.tmpdir();
+  for (const candidate of candidates) {
+    try {
+      if (fs.existsSync(candidate) && fs.statSync(candidate).isDirectory()) {
+        tempDir = path.join(candidate, '.tmp');
+        fs.mkdirSync(tempDir, { recursive: true });
+        createdInsideDevFlow = true;
+        break;
+      }
+    } catch {
+      // Try next candidate or fall back to os.tmpdir()
     }
-  } catch {
-    tempDir = os.tmpdir();
   }
 
   const filename = `dev-council-prompt-${process.pid}-${crypto.randomUUID()}.md`;
@@ -257,7 +268,8 @@ function resolveWindowsExecutable(command: string, cwd: string, env: NodeJS.Proc
     return checkBase(absCandidate);
   }
 
-  const searchDirs = [cwd, ...getEnvPathValue(env).split(path.delimiter).filter(Boolean)];
+  // Never search `cwd` for bare command names so untrusted repositories cannot hijack CLI binaries on Windows
+  const searchDirs = getEnvPathValue(env).split(path.delimiter).filter(Boolean);
   for (const dir of searchDirs) {
     const hit = checkBase(path.join(dir, command));
     if (hit) {
@@ -540,7 +552,7 @@ export function classifyRetryableError(err: unknown): {
 
   const message = err instanceof Error ? err.message : String(err);
 
-  if (/\b(?:ABORTED|TIMEOUT)\b/.test(message)) {
+  if (/^\[[a-z0-9_-]+:(?:[a-z0-9_-]+:)?(?:ABORTED|TIMEOUT)\]/i.test(message)) {
     return { retryable: false, reason: message };
   }
 
@@ -646,7 +658,10 @@ function parsePorcelainStatusZ(buf: Buffer): Map<string, string> {
     const xy = entry.slice(0, 2);
     const rawPath = normalizePosixPath(entry.slice(3));
 
-    if ((xy[0] === 'R' || xy[0] === 'C') && i + 1 < tokens.length) {
+    if (
+      (xy[0] === 'R' || xy[0] === 'C' || xy[1] === 'R' || xy[1] === 'C') &&
+      i + 1 < tokens.length
+    ) {
       const origPath = normalizePosixPath(tokens[i + 1]!);
       if (!isInternalDevFlowRelPath(rawPath)) {
         map.set(rawPath, `${xy}<-${origPath}`);
@@ -908,39 +923,6 @@ export function diffWorkspaceGitSnapshots(
   };
 }
 
-function mergeDirtyWriteAudits(
-  primary: DirtyWriteAudit,
-  extras: DirtyWriteAudit[],
-  actorLabel: string,
-): DirtyWriteAudit {
-  const byKey = new Map<string, DirtyWriteMutation>();
-  for (const audit of [primary, ...extras]) {
-    for (const m of audit.mutations) {
-      const key = `${m.repoPath}::${m.path}`;
-      if (!byKey.has(key)) {
-        byKey.set(key, m);
-      }
-    }
-  }
-
-  if (byKey.size === 0) {
-    return { detected: false, mutations: [] };
-  }
-
-  const mutations = Array.from(byKey.values());
-  const formattedItems = mutations
-    .slice(0, 10)
-    .map((m) => `[${m.repoName}] ${m.path} (${m.kind})`)
-    .join(', ');
-  const moreSuffix = mutations.length > 10 ? ` (+${mutations.length - 10} more)` : '';
-
-  return {
-    detected: true,
-    mutations,
-    warning: `[DIRTY_WRITE_DETECTED] Read-only violation during ${actorLabel}: unauthorized workspace modifications detected in ${formattedItems}${moreSuffix}. Inspect \`git diff\` / \`git status\` before committing!`,
-  };
-}
-
 // ---------------------------------------------------------------------------
 // Single-Model Execution (`invokeModel`)
 // ---------------------------------------------------------------------------
@@ -971,6 +953,13 @@ function resolveModelDef(
 export async function invokeModel(
   options: AdapterInvokeOptions,
 ): Promise<AdapterInvokeResult> {
+  return invokeModelInternal(options, { skipDirtyWriteAudit: false });
+}
+
+async function invokeModelInternal(
+  options: AdapterInvokeOptions,
+  internalOpts: { skipDirtyWriteAudit: boolean },
+): Promise<AdapterInvokeResult> {
   const mergedCallerEnv = mergeEnvCrossPlatform(process.env, options.env);
   assertNotRecursiveChild(mergedCallerEnv);
 
@@ -991,14 +980,30 @@ export async function invokeModel(
   );
 
   const startedAt = Date.now();
-  const snapshotBefore = captureWorkspaceGitSnapshot(cwd, options.workspace);
+  const snapshotBefore = internalOpts.skipDirtyWriteAudit
+    ? null
+    : captureWorkspaceGitSnapshot(cwd, options.workspace);
 
   const tempPayload =
-    modelDef.adapter === 'api' ? null : createTempPromptPayload(options.prompt, cwd);
+    modelDef.adapter === 'api'
+      ? null
+      : createTempPromptPayload(options.prompt, cwd, options.workspace);
 
   if (tempPayload && options.onTempFileCreated) {
     options.onTempFileCreated(tempPayload.promptFilePath);
   }
+
+  const computeAudit = (): DirtyWriteAudit => {
+    if (!snapshotBefore) {
+      return { detected: false, mutations: [] };
+    }
+    const snapshotAfter = captureWorkspaceGitSnapshot(cwd, options.workspace);
+    return diffWorkspaceGitSnapshots(
+      snapshotBefore,
+      snapshotAfter,
+      `model "${options.modelId}" (${modelDef.adapter})`,
+    );
+  };
 
   let attempts = 0;
 
@@ -1027,19 +1032,15 @@ export async function invokeModel(
                 modelDef,
                 payload: tempPayload!,
                 cwd,
-                protectAiCredits: config.defaults.protectAiCredits,
                 timeoutMs,
                 ...(options.env ? { env: options.env } : {}),
                 ...(options.signal ? { signal: options.signal } : {}),
               });
 
-        const snapshotAfter = captureWorkspaceGitSnapshot(cwd, options.workspace);
-        const dirtyWrite = diffWorkspaceGitSnapshots(
-          snapshotBefore,
-          snapshotAfter,
-          `model "${options.modelId}" (${modelDef.adapter})`,
-        );
+        // Clean up temporary prompt file before taking the post-run git snapshot
+        tempPayload?.cleanup();
 
+        const dirtyWrite = computeAudit();
         if (dirtyWrite.detected && options.failOnDirtyWrite) {
           throw new DirtyWriteViolationError(dirtyWrite);
         }
@@ -1066,10 +1067,21 @@ export async function invokeModel(
         const retriesUsed = attempts - 1;
 
         if (!retryCheck.retryable || retriesUsed >= maxRetries || options.signal?.aborted) {
-          throw Object.assign(
-            err instanceof Error ? err : new Error(String(err)),
-            { attempts, retryable: retryCheck.retryable },
-          );
+          tempPayload?.cleanup();
+
+          let finalErr = err instanceof Error ? err : new Error(String(err));
+          if (!(finalErr instanceof DirtyWriteViolationError)) {
+            const dirtyOnFailure = computeAudit();
+            if (dirtyOnFailure.detected && dirtyOnFailure.warning) {
+              finalErr = new Error(`${finalErr.message}\n${dirtyOnFailure.warning}`);
+              Object.assign(finalErr, { dirtyWrite: dirtyOnFailure });
+            }
+          }
+
+          throw Object.assign(finalErr, {
+            attempts,
+            retryable: retryCheck.retryable,
+          });
         }
 
         const expDelay = retryBaseDelayMs * Math.pow(2, retriesUsed);
@@ -1099,7 +1111,6 @@ async function runSingleCliAttempt(params: {
   modelDef: ModelDefinition;
   payload: CliPromptPayload;
   cwd: string;
-  protectAiCredits: boolean;
   timeoutMs: number;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
@@ -1107,7 +1118,6 @@ async function runSingleCliAttempt(params: {
   const cliAdapter = getCliAdapter(params.modelDef.adapter as Exclude<AdapterKind, 'api'>);
   const plan = cliAdapter.buildInvocation(params.modelDef, params.payload, {
     cwd: params.cwd,
-    protectAiCredits: params.protectAiCredits,
   });
 
   const outcome = await executeCliPlan(plan, {
@@ -1164,7 +1174,7 @@ async function runSingleCliAttempt(params: {
  * - Supports `--only <model>` single-model selective re-runs
  * - Isolates partial failures so a failing/rate-limited peer never discards healthy model outputs
  * - Generates actionable `--only <model>` retry hints for every failed model
- * - Performs batch-wide + per-model read-only dirty-write auditing
+ * - Performs a single authoritative pre-batch / post-batch dirty-write audit (avoiding cross-worker snapshot races)
  */
 export async function runModelsParallel(
   options: ParallelInvokeOptions,
@@ -1202,7 +1212,6 @@ export async function runModelsParallel(
   const batchSnapshotBefore = captureWorkspaceGitSnapshot(cwd, options.workspace);
 
   const outcomes: Array<ParallelModelOutcome | undefined> = new Array(targetModelIds.length);
-  const perModelDirtyAudits: DirtyWriteAudit[] = [];
   let nextIndex = 0;
 
   const worker = async (): Promise<void> => {
@@ -1220,31 +1229,27 @@ export async function runModelsParallel(
         typeof options.prompt === 'function' ? options.prompt(modelId) : options.prompt;
 
       try {
-        const result = await invokeModel({
-          modelId,
-          prompt: promptText,
-          cwd,
-          config,
-          ...(options.workspace ? { workspace: options.workspace } : {}),
-          ...(options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
-          ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
-          ...(options.retryBaseDelayMs !== undefined
-            ? { retryBaseDelayMs: options.retryBaseDelayMs }
-            : {}),
-          ...(options.maxToolTurns !== undefined
-            ? { maxToolTurns: options.maxToolTurns }
-            : {}),
-          ...(options.env ? { env: options.env } : {}),
-          ...(options.signal ? { signal: options.signal } : {}),
-          ...(options.failOnDirtyWrite !== undefined
-            ? { failOnDirtyWrite: options.failOnDirtyWrite }
-            : {}),
-          ...(options.onRetry ? { onRetry: options.onRetry } : {}),
-        });
-
-        if (result.dirtyWrite.detected) {
-          perModelDirtyAudits.push(result.dirtyWrite);
-        }
+        const result = await invokeModelInternal(
+          {
+            modelId,
+            prompt: promptText,
+            cwd,
+            config,
+            ...(options.workspace ? { workspace: options.workspace } : {}),
+            ...(options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
+            ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
+            ...(options.retryBaseDelayMs !== undefined
+              ? { retryBaseDelayMs: options.retryBaseDelayMs }
+              : {}),
+            ...(options.maxToolTurns !== undefined
+              ? { maxToolTurns: options.maxToolTurns }
+              : {}),
+            ...(options.env ? { env: options.env } : {}),
+            ...(options.signal ? { signal: options.signal } : {}),
+            ...(options.onRetry ? { onRetry: options.onRetry } : {}),
+          },
+          { skipDirtyWriteAudit: true },
+        );
 
         outcomes[idx] = {
           modelId,
@@ -1284,16 +1289,15 @@ export async function runModelsParallel(
   await Promise.all(Array.from({ length: concurrency }, () => worker()));
 
   const batchSnapshotAfter = captureWorkspaceGitSnapshot(cwd, options.workspace);
-  const netBatchAudit = diffWorkspaceGitSnapshots(
+  const dirtyWrite = diffWorkspaceGitSnapshots(
     batchSnapshotBefore,
     batchSnapshotAfter,
     `parallel review (${targetModelIds.join(', ')})`,
   );
-  const dirtyWrite = mergeDirtyWriteAudits(
-    netBatchAudit,
-    perModelDirtyAudits,
-    `parallel review (${targetModelIds.join(', ')})`,
-  );
+
+  if (dirtyWrite.detected && options.failOnDirtyWrite) {
+    throw new DirtyWriteViolationError(dirtyWrite);
+  }
 
   const finalizedOutcomes = outcomes.filter(
     (item): item is ParallelModelOutcome => item !== undefined,

@@ -340,7 +340,6 @@ export interface AdapterParsedOutput {
 
 export interface CliAdapterContext {
   cwd: string;
-  protectAiCredits?: boolean;
 }
 
 export interface CliAdapter {

@@ -234,13 +234,16 @@ function resolveSafeWorkspacePath(
     const segments = normalizedInput.split('/').filter(Boolean);
     const firstSeg = segments[0];
 
+    const primaryCandidate = path.resolve(primaryRoot.rootPath, trimmed);
+    const insidePrimary = isSubpath(primaryCandidate, primaryRoot.rootPath);
+
     // Support linked multi-repo paths like `backend/app/main.py` when `backend` is outside primary cwd
     const namedRepoRoot = firstSeg
       ? roots.find(
           (r) =>
             r.multiRepoPrefixed &&
             r.label.toLowerCase() === firstSeg.toLowerCase() &&
-            !fs.existsSync(path.resolve(primaryRoot.rootPath, trimmed)),
+            (!insidePrimary || !fs.existsSync(primaryCandidate)),
         )
       : undefined;
 
@@ -252,7 +255,7 @@ function resolveSafeWorkspacePath(
         : namedRepoRoot.rootPath;
     } else {
       lexicalRoot = primaryRoot;
-      lexicalTarget = path.resolve(primaryRoot.rootPath, trimmed);
+      lexicalTarget = primaryCandidate;
     }
 
     if (!isSubpath(lexicalTarget, lexicalRoot.rootPath)) {
@@ -263,27 +266,25 @@ function resolveSafeWorkspacePath(
     }
   }
 
+  const checkRelExclusion = (rel: string, isDir: boolean, labelPrefix: string): string | null => {
+    if (!rel || rel === '.') return null;
+    if (hasForbiddenInternalSegment(rel)) {
+      return `[ACCESS_DENIED] ${labelPrefix} "${rawInputPath}" accesses forbidden internal path.`;
+    }
+    const reason = classifyFileExclusion(rel) ?? (isDir ? classifyFileExclusion(`${rel}/__probe__`) : null);
+    if (reason === 'sensitive') {
+      return `[ACCESS_DENIED] ${labelPrefix} "${rawInputPath}" points to a sensitive file or directory.`;
+    }
+    if (reason !== null) {
+      return `[EXCLUDED] ${labelPrefix} "${rawInputPath}" is excluded from review (${reason}).`;
+    }
+    return null;
+  };
+
   const lexicalRel = normalizePosixPath(path.relative(lexicalRoot.rootPath, lexicalTarget));
-  if (lexicalRel && lexicalRel !== '.') {
-    if (hasForbiddenInternalSegment(lexicalRel)) {
-      return {
-        ok: false,
-        error: `[ACCESS_DENIED] Accessing internal VCS or workflow directory "${rawInputPath}" is forbidden.`,
-      };
-    }
-    const lexicalExclusion = classifyFileExclusion(lexicalRel);
-    if (lexicalExclusion === 'sensitive') {
-      return {
-        ok: false,
-        error: `[ACCESS_DENIED] Reading sensitive or secret file "${rawInputPath}" is strictly forbidden.`,
-      };
-    }
-    if (lexicalExclusion !== null) {
-      return {
-        ok: false,
-        error: `[EXCLUDED] File "${rawInputPath}" is excluded from review (${lexicalExclusion}).`,
-      };
-    }
+  const lexicalDenied = checkRelExclusion(lexicalRel, false, 'Path');
+  if (lexicalDenied) {
+    return { ok: false, error: lexicalDenied };
   }
 
   let lstat: fs.Stats;
@@ -293,7 +294,7 @@ function resolveSafeWorkspacePath(
     return { ok: false, error: `[NOT_FOUND] File or directory not found: "${rawInputPath}".` };
   }
 
-  // Canonicalize symlink chain and re-verify BOTH workspace boundary AND sensitive exclusion
+  // Canonicalize symlink chain and re-verify BOTH workspace boundary AND file/directory exclusion
   const canonicalTarget = canonicalizePath(lexicalTarget);
   const canonicalRoot = roots.find((r) => isSubpath(canonicalTarget, r.rootPath));
   if (!canonicalRoot) {
@@ -303,34 +304,21 @@ function resolveSafeWorkspacePath(
     };
   }
 
-  const canonicalRel = normalizePosixPath(path.relative(canonicalRoot.rootPath, canonicalTarget));
-  if (canonicalRel && canonicalRel !== '.') {
-    if (hasForbiddenInternalSegment(canonicalRel)) {
-      return {
-        ok: false,
-        error: `[ACCESS_DENIED] Symlink target for "${rawInputPath}" resolves to forbidden internal path.`,
-      };
-    }
-    const canonicalExclusion = classifyFileExclusion(canonicalRel);
-    if (canonicalExclusion === 'sensitive') {
-      return {
-        ok: false,
-        error: `[ACCESS_DENIED] Symlink target for "${rawInputPath}" points to a sensitive file.`,
-      };
-    }
-    if (canonicalExclusion !== null) {
-      return {
-        ok: false,
-        error: `[EXCLUDED] Symlink target for "${rawInputPath}" resolves to excluded file (${canonicalExclusion}).`,
-      };
-    }
-  }
-
   let realStat: fs.Stats;
   try {
     realStat = lstat.isSymbolicLink() ? fs.statSync(canonicalTarget) : lstat;
   } catch {
     return { ok: false, error: `[NOT_FOUND] Broken symlink: "${rawInputPath}".` };
+  }
+
+  const canonicalRel = normalizePosixPath(path.relative(canonicalRoot.rootPath, canonicalTarget));
+  const canonicalDenied = checkRelExclusion(
+    canonicalRel,
+    realStat.isDirectory(),
+    lstat.isSymbolicLink() ? 'Symlink target for' : 'Path',
+  );
+  if (canonicalDenied) {
+    return { ok: false, error: canonicalDenied };
   }
 
   if (!options.allowDirectory && !realStat.isFile()) {
@@ -558,6 +546,52 @@ function executeReadFileTool(args: Record<string, unknown>, roots: AllowedRoot[]
   return `${header}\n${numbered.join('\n')}`;
 }
 
+function resolveScopedCandidates(
+  subPath: string,
+  roots: AllowedRoot[],
+): { ok: true; singleFileDisplay?: string; files: SafeFileCandidate[] } | { ok: false; error: string } {
+  const budget = { remaining: MAX_WALKED_FILES };
+
+  if (subPath) {
+    const resolved = resolveSafeWorkspacePath(subPath, roots, { allowDirectory: true });
+    if (!resolved.ok) {
+      return { ok: false, error: resolved.error };
+    }
+    if (resolved.stat.isFile()) {
+      return {
+        ok: true,
+        singleFileDisplay: resolved.relDisplayPath,
+        files: [
+          {
+            absPath: resolved.absPath,
+            relFromSearchRoot: path.basename(resolved.absPath),
+            displayPath: resolved.relDisplayPath,
+          },
+        ],
+      };
+    }
+    const prefix = resolved.relDisplayPath === '.' ? '' : resolved.relDisplayPath;
+    return {
+      ok: true,
+      files: collectSafeWorkspaceFiles(
+        resolved.absPath,
+        resolved.matchedRoot,
+        roots,
+        prefix,
+        budget,
+      ),
+    };
+  }
+
+  const files: SafeFileCandidate[] = [];
+  const walkRoots = selectNonOverlappingWalkRoots(roots);
+  for (const root of walkRoots) {
+    const prefix = walkRoots.length > 1 && root.multiRepoPrefixed ? root.label : '';
+    files.push(...collectSafeWorkspaceFiles(root.rootPath, root, roots, prefix, budget));
+  }
+  return { ok: true, files };
+}
+
 function executeGlobFilesTool(args: Record<string, unknown>, roots: AllowedRoot[]): string {
   const patternStr =
     typeof args.pattern === 'string' && args.pattern.trim() ? args.pattern.trim() : '**/*';
@@ -574,39 +608,16 @@ function executeGlobFilesTool(args: Record<string, unknown>, roots: AllowedRoot[
     return `[TOOL_ERROR] Invalid glob pattern "${patternStr}": ${(err as Error).message}`;
   }
 
-  const budget = { remaining: MAX_WALKED_FILES };
-  const candidates: SafeFileCandidate[] = [];
-
-  if (subPath) {
-    const resolved = resolveSafeWorkspacePath(subPath, roots, { allowDirectory: true });
-    if (!resolved.ok) {
-      return resolved.error;
-    }
-    if (resolved.stat.isFile()) {
-      return resolved.relDisplayPath;
-    }
-    const prefix = resolved.relDisplayPath === '.' ? '' : resolved.relDisplayPath;
-    candidates.push(
-      ...collectSafeWorkspaceFiles(
-        resolved.absPath,
-        resolved.matchedRoot,
-        roots,
-        prefix,
-        budget,
-      ),
-    );
-  } else {
-    const walkRoots = selectNonOverlappingWalkRoots(roots);
-    for (const root of walkRoots) {
-      const prefix = walkRoots.length > 1 && root.multiRepoPrefixed ? root.label : '';
-      candidates.push(
-        ...collectSafeWorkspaceFiles(root.rootPath, root, roots, prefix, budget),
-      );
-    }
+  const scoped = resolveScopedCandidates(subPath, roots);
+  if (!scoped.ok) {
+    return scoped.error;
+  }
+  if (scoped.singleFileDisplay) {
+    return scoped.singleFileDisplay;
   }
 
   const matched: string[] = [];
-  for (const file of candidates) {
+  for (const file of scoped.files) {
     const base = path.posix.basename(file.relFromSearchRoot);
     if (
       matcher.test(file.relFromSearchRoot) ||
@@ -631,6 +642,8 @@ function executeGlobFilesTool(args: Record<string, unknown>, roots: AllowedRoot[
   return `${matched.join('\n')}${suffix}`;
 }
 
+const NESTED_QUANTIFIER_RE = /\([^()]*[+*][^()]*\)[+*?{]/;
+
 function executeGrepTextTool(args: Record<string, unknown>, roots: AllowedRoot[]): string {
   const patternStr = typeof args.pattern === 'string' ? args.pattern : '';
   if (!patternStr.trim()) {
@@ -643,6 +656,9 @@ function executeGrepTextTool(args: Record<string, unknown>, roots: AllowedRoot[]
   const isRegex = args.is_regex === true;
   let regex: RegExp | null = null;
   if (isRegex) {
+    if (NESTED_QUANTIFIER_RE.test(patternStr)) {
+      return `[TOOL_ERROR] Regular expression "${patternStr}" contains nested quantifiers; simplify pattern or set is_regex=false.`;
+    }
     try {
       regex = new RegExp(patternStr);
     } catch (err) {
@@ -651,45 +667,14 @@ function executeGrepTextTool(args: Record<string, unknown>, roots: AllowedRoot[]
   }
 
   const subPath = typeof args.path === 'string' && args.path.trim() ? args.path.trim() : '';
-  const budget = { remaining: MAX_WALKED_FILES };
-  const filesToSearch: SafeFileCandidate[] = [];
-
-  if (subPath) {
-    const resolved = resolveSafeWorkspacePath(subPath, roots, { allowDirectory: true });
-    if (!resolved.ok) {
-      return resolved.error;
-    }
-    if (resolved.stat.isFile()) {
-      filesToSearch.push({
-        absPath: resolved.absPath,
-        relFromSearchRoot: path.basename(resolved.absPath),
-        displayPath: resolved.relDisplayPath,
-      });
-    } else {
-      const prefix = resolved.relDisplayPath === '.' ? '' : resolved.relDisplayPath;
-      filesToSearch.push(
-        ...collectSafeWorkspaceFiles(
-          resolved.absPath,
-          resolved.matchedRoot,
-          roots,
-          prefix,
-          budget,
-        ),
-      );
-    }
-  } else {
-    const walkRoots = selectNonOverlappingWalkRoots(roots);
-    for (const root of walkRoots) {
-      const prefix = walkRoots.length > 1 && root.multiRepoPrefixed ? root.label : '';
-      filesToSearch.push(
-        ...collectSafeWorkspaceFiles(root.rootPath, root, roots, prefix, budget),
-      );
-    }
+  const scoped = resolveScopedCandidates(subPath, roots);
+  if (!scoped.ok) {
+    return scoped.error;
   }
 
   const matches: string[] = [];
 
-  for (const file of filesToSearch) {
+  for (const file of scoped.files) {
     if (matches.length >= MAX_GREP_MATCHES) break;
 
     let stat: fs.Stats;
@@ -712,18 +697,22 @@ function executeGrepTextTool(args: Record<string, unknown>, roots: AllowedRoot[]
       continue;
     }
 
-    const lines = buf.toString('utf8').split(/\r?\n/);
+    // Redact the full file text BEFORE splitting lines so multi-line PEM private keys
+    // are scrubbed intact and secret values can never be probed via substring oracle
+    const redactedWholeFile = redactInlineSecrets(buf.toString('utf8')).text;
+    const lines = redactedWholeFile.split(/\r?\n/);
+
     for (let idx = 0; idx < lines.length; idx += 1) {
       const rawLine = lines[idx]!;
       const boundedLine =
         rawLine.length > MAX_GREP_LINE_CHARS ? rawLine.slice(0, MAX_GREP_LINE_CHARS) : rawLine;
       const hit = regex ? regex.test(boundedLine) : boundedLine.includes(patternStr);
       if (hit) {
-        const redactedLine = redactInlineSecrets(boundedLine).text.trim();
+        const trimmedLine = boundedLine.trim();
         const snippet =
-          redactedLine.length > MAX_GREP_SNIPPET_CHARS
-            ? `${redactedLine.slice(0, MAX_GREP_SNIPPET_CHARS)}...`
-            : redactedLine;
+          trimmedLine.length > MAX_GREP_SNIPPET_CHARS
+            ? `${trimmedLine.slice(0, MAX_GREP_SNIPPET_CHARS)}...`
+            : trimmedLine;
         matches.push(`${file.displayPath}:${idx + 1}: ${snippet}`);
         if (matches.length >= MAX_GREP_MATCHES) {
           break;
@@ -1016,7 +1005,11 @@ async function runOpenAiCompatibleLoop(params: {
     const reqBody: Record<string, unknown> = {
       model: params.model,
       messages,
-      ...(allowTools ? { tools: toolsPayload, tool_choice: 'auto' } : {}),
+      ...(allowTools
+        ? { tools: toolsPayload, tool_choice: 'auto' }
+        : toolRoundsUsed > 0
+          ? { tools: toolsPayload, tool_choice: 'none' }
+          : {}),
     };
 
     const json = await postJson(
@@ -1145,12 +1138,18 @@ async function runAnthropicLoop(params: {
 
   for (let turn = 0; turn <= params.maxToolTurns; turn += 1) {
     const allowTools = turn < params.maxToolTurns;
+    // Anthropic Messages API requires `tools` whenever `messages` contain `tool_use`/`tool_result` blocks;
+    // disable further calls on the final synthesis turn via `tool_choice: { type: 'none' }`.
     const reqBody: Record<string, unknown> = {
       model: params.model,
       max_tokens: 8192,
       system: READ_ONLY_SYSTEM_GUARDRAIL,
       messages,
-      ...(allowTools ? { tools: toolsPayload } : {}),
+      ...(allowTools
+        ? { tools: toolsPayload, tool_choice: { type: 'auto' } }
+        : toolRoundsUsed > 0
+          ? { tools: toolsPayload, tool_choice: { type: 'none' } }
+          : {}),
     };
 
     const json = await postJson(
@@ -1272,7 +1271,14 @@ async function runGeminiLoop(params: {
     const reqBody: Record<string, unknown> = {
       systemInstruction: { parts: [{ text: READ_ONLY_SYSTEM_GUARDRAIL }] },
       contents,
-      ...(allowTools ? { tools: [{ functionDeclarations }] } : {}),
+      ...(allowTools
+        ? { tools: [{ functionDeclarations }] }
+        : toolRoundsUsed > 0
+          ? {
+              tools: [{ functionDeclarations }],
+              toolConfig: { functionCallingConfig: { mode: 'NONE' } },
+            }
+          : {}),
     };
 
     const json = await postJson(
@@ -1306,12 +1312,13 @@ async function runGeminiLoop(params: {
       firstCandidate && isPlainObject(firstCandidate.content) ? firstCandidate.content : undefined;
     const parts = modelContent && Array.isArray(modelContent.parts) ? modelContent.parts : [];
 
-    const functionCalls: Array<{ name: string; args: Record<string, unknown> }> = [];
+    const functionCalls: Array<{ id?: string; name: string; args: Record<string, unknown> }> = [];
     if (allowTools) {
       for (const part of parts) {
         if (isPlainObject(part) && isPlainObject(part.functionCall)) {
           const fc = part.functionCall;
           functionCalls.push({
+            ...(typeof fc.id === 'string' && fc.id.length > 0 ? { id: fc.id } : {}),
             name: typeof fc.name === 'string' ? fc.name : '',
             args: isPlainObject(fc.args) ? fc.args : {},
           });
@@ -1334,6 +1341,7 @@ async function runGeminiLoop(params: {
         });
         return {
           functionResponse: {
+            ...(fc.id ? { id: fc.id } : {}),
             name: fc.name,
             response: {
               output: res.output,
@@ -1403,6 +1411,25 @@ function defaultBaseUrlEnvForProvider(provider: ApiProvider): string {
   }
 }
 
+function lookupEnvValue(
+  overrideEnv: NodeJS.ProcessEnv | undefined,
+  key: string,
+): string | undefined {
+  const findIn = (source: NodeJS.ProcessEnv | undefined): string | undefined => {
+    if (!source) return undefined;
+    if (source[key] !== undefined) return source[key];
+    if (process.platform === 'win32') {
+      const upper = key.toUpperCase();
+      for (const [k, v] of Object.entries(source)) {
+        if (k.toUpperCase() === upper) return v;
+      }
+    }
+    return undefined;
+  };
+  const fromOverride = findIn(overrideEnv);
+  return fromOverride !== undefined ? fromOverride : findIn(process.env);
+}
+
 export interface ApiAdapterRunOptions {
   modelId: string;
   modelDef: ModelDefinition;
@@ -1423,10 +1450,9 @@ export async function invokeApiAdapter(
   options: ApiAdapterRunOptions,
 ): Promise<AdapterParsedOutput> {
   const provider: ApiProvider = options.modelDef.provider ?? 'openai-compatible';
-  const mergedEnv: NodeJS.ProcessEnv = { ...process.env, ...(options.env ?? {}) };
 
   const apiKeyEnv = options.modelDef.apiKeyEnv?.trim() || defaultApiKeyEnvForProvider(provider);
-  const apiKey = mergedEnv[apiKeyEnv]?.trim();
+  const apiKey = lookupEnvValue(options.env, apiKeyEnv)?.trim();
   if (!apiKey) {
     throw new Error(
       `Missing API key for model "${options.modelId}" (provider: ${provider}). Set environment variable "${apiKeyEnv}" or switch back to a subscription CLI model.`,
@@ -1434,7 +1460,7 @@ export async function invokeApiAdapter(
   }
 
   const baseUrlEnv = options.modelDef.baseUrlEnv?.trim() || defaultBaseUrlEnvForProvider(provider);
-  const baseUrl = mergedEnv[baseUrlEnv]?.trim() || undefined;
+  const baseUrl = lookupEnvValue(options.env, baseUrlEnv)?.trim() || undefined;
   const maxToolTurns = Math.max(
     0,
     Math.floor(options.maxToolTurns ?? DEFAULT_MAX_TOOL_TURNS),

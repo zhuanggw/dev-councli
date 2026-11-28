@@ -34,6 +34,18 @@ function isCursorEnvelope(obj: Record<string, unknown>): boolean {
   );
 }
 
+function tryParseJsonObject(raw: string): Record<string, unknown> | null {
+  if (!raw.startsWith('{') || !raw.endsWith('}')) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 export function parseCursorOutput(
   stdout: string,
   stderr = '',
@@ -41,40 +53,32 @@ export function parseCursorOutput(
 ): AdapterParsedOutput {
   const trimmed = stdout.trim();
 
-  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (isPlainObject(parsed) && isCursorEnvelope(parsed)) {
-        const isError =
-          parsed.is_error === true ||
-          (typeof parsed.subtype === 'string' && parsed.subtype.toLowerCase() === 'error');
-        const text =
-          typeof parsed.result === 'string'
-            ? parsed.result.trim()
-            : typeof parsed.response === 'string'
-              ? parsed.response.trim()
-              : '';
-        const errText =
-          typeof parsed.error === 'string' ? parsed.error.trim() : text || stderr.trim();
+  const parsed = tryParseJsonObject(trimmed);
+  if (parsed && isCursorEnvelope(parsed)) {
+    const isError =
+      parsed.is_error === true ||
+      (typeof parsed.subtype === 'string' && parsed.subtype.toLowerCase() === 'error');
+    const text =
+      typeof parsed.result === 'string'
+        ? parsed.result.trim()
+        : typeof parsed.response === 'string'
+          ? parsed.response.trim()
+          : '';
+    const errText =
+      typeof parsed.error === 'string' ? parsed.error.trim() : text || stderr.trim();
 
-        if (isError || exitCode !== 0) {
-          throw new Error(`[cursor:ERROR] ${errText || `Cursor CLI exited with code ${exitCode}`}`);
-        }
-        if (!text) {
-          throw new Error('Cursor CLI (`agent`) returned an empty result envelope.');
-        }
-        return {
-          content: text,
-          ...(typeof parsed.session_id === 'string'
-            ? { metadata: { sessionId: parsed.session_id } }
-            : {}),
-        };
-      }
-    } catch (err) {
-      if (err instanceof Error && err.message.startsWith('[cursor:')) {
-        throw err;
-      }
+    if (isError || exitCode !== 0) {
+      throw new Error(`[cursor:ERROR] ${errText || `Cursor CLI exited with code ${exitCode}`}`);
     }
+    if (!text) {
+      throw new Error('[cursor:EMPTY] Cursor CLI (`agent`) returned an empty result envelope.');
+    }
+    return {
+      content: text,
+      ...(typeof parsed.session_id === 'string'
+        ? { metadata: { sessionId: parsed.session_id } }
+        : {}),
+    };
   }
 
   if (exitCode !== 0) {
@@ -83,7 +87,7 @@ export function parseCursorOutput(
   }
 
   if (!trimmed) {
-    throw new Error('Cursor CLI (`agent`) produced empty stdout.');
+    throw new Error('[cursor:EMPTY] Cursor CLI (`agent`) produced empty stdout.');
   }
 
   return { content: trimmed };

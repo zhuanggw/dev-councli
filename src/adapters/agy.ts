@@ -120,6 +120,18 @@ function unwrapAgyEnvelopeRecord(
   };
 }
 
+function tryParseJsonObject(raw: string): Record<string, unknown> | null {
+  if (!raw.startsWith('{') || !raw.endsWith('}')) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    return isPlainObject(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Unwraps Antigravity CLI (`agy`) output across:
  * 1. `--output-format json` single-object envelopes (`{ conversation_id, status, response, error, usage }`)
@@ -130,25 +142,14 @@ export function unwrapAgyOutput(stdout: string, stderr = '', exitCode = 0): Adap
   const trimmed = stdout.trim();
 
   if (trimmed.length > 0) {
-    // 1. Direct single-JSON-object check
-    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (isPlainObject(parsed) && isAgyEnvelopeObject(parsed)) {
-          const result = unwrapAgyEnvelopeRecord(parsed, stderr);
-          if (exitCode !== 0) {
-            throw new Error(
-              `[agy:EXIT_${exitCode}] ${stderr.trim() || result.content}`,
-            );
-          }
-          return result;
-        }
-      } catch (err) {
-        // Re-throw explicit envelope errors (`[agy:...]`), otherwise try NDJSON / line scan below
-        if (err instanceof Error && err.message.startsWith('[agy:')) {
-          throw err;
-        }
+    // 1. Direct single-JSON-object check (JSON syntax errors fall through; envelope errors always throw)
+    const directObj = tryParseJsonObject(trimmed);
+    if (directObj && isAgyEnvelopeObject(directObj)) {
+      const result = unwrapAgyEnvelopeRecord(directObj, stderr);
+      if (exitCode !== 0) {
+        throw new Error(`[agy:EXIT_${exitCode}] ${stderr.trim() || result.content}`);
       }
+      return result;
     }
 
     // 2. NDJSON (`stream-json`) or stdout with diagnostic prefix lines before the JSON envelope
@@ -161,22 +162,15 @@ export function unwrapAgyOutput(stdout: string, stderr = '', exitCode = 0): Adap
     const streamedDeltas: string[] = [];
 
     for (const line of lines) {
-      if (!line.startsWith('{') || !line.endsWith('}')) {
-        continue;
-      }
-      try {
-        const obj = JSON.parse(line) as unknown;
-        if (!isPlainObject(obj)) continue;
-        if (isAgyEnvelopeObject(obj)) {
-          resultEnvelope = obj;
-        } else if (obj.event === 'step_update' && isPlainObject(obj.step_update)) {
-          const delta = obj.step_update.text_delta;
-          if (typeof delta === 'string') {
-            streamedDeltas.push(delta);
-          }
+      const obj = tryParseJsonObject(line);
+      if (!obj) continue;
+      if (isAgyEnvelopeObject(obj)) {
+        resultEnvelope = obj;
+      } else if (obj.event === 'step_update' && isPlainObject(obj.step_update)) {
+        const delta = obj.step_update.text_delta;
+        if (typeof delta === 'string') {
+          streamedDeltas.push(delta);
         }
-      } catch {
-        // Non-JSON line; ignore during scan
       }
     }
 
@@ -202,7 +196,7 @@ export function unwrapAgyOutput(stdout: string, stderr = '', exitCode = 0): Adap
   }
 
   if (!trimmed) {
-    throw new Error('Antigravity CLI (`agy`) produced empty stdout.');
+    throw new Error('[agy:EMPTY] Antigravity CLI (`agy`) produced empty stdout.');
   }
 
   return { content: trimmed };
@@ -231,16 +225,10 @@ export const agyAdapter: CliAdapter = {
             modelDef.model,
           ];
 
-    const env: Record<string, string> = {};
-    if (context.protectAiCredits !== false) {
-      env.AGY_PROTECT_AI_CREDITS = '1';
-    }
-
     return {
       adapter: 'agy',
       command,
       args,
-      ...(Object.keys(env).length > 0 ? { env } : {}),
     };
   },
 

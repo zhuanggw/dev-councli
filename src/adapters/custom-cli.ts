@@ -81,23 +81,26 @@ export const customCliAdapter: CliAdapter = {
 
     // Unwrap optional explicit wrapper envelopes (`{ status, response }` without altering raw review JSON)
     if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      let parsed: unknown = null;
       try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (
-          isPlainObject(parsed) &&
-          typeof parsed.status === 'string' &&
-          typeof parsed.response === 'string'
-        ) {
-          if (parsed.status.toUpperCase() !== 'SUCCESS') {
-            const errMsg = typeof parsed.error === 'string' ? parsed.error : stderr.trim();
-            throw new Error(`[custom-cli:${parsed.status}] ${errMsg || 'Non-success envelope'}`);
-          }
-          return { content: parsed.response.trim() };
+        parsed = JSON.parse(trimmed);
+      } catch {
+        parsed = null;
+      }
+      if (
+        isPlainObject(parsed) &&
+        typeof parsed.status === 'string' &&
+        typeof parsed.response === 'string'
+      ) {
+        if (parsed.status.toUpperCase() !== 'SUCCESS') {
+          const errMsg = typeof parsed.error === 'string' ? parsed.error : stderr.trim();
+          throw new Error(`[custom-cli:${parsed.status}] ${errMsg || 'Non-success envelope'}`);
         }
-      } catch (err) {
-        if (err instanceof Error && err.message.startsWith('[custom-cli:')) {
-          throw err;
+        const unwrapped = parsed.response.trim();
+        if (!unwrapped) {
+          throw new Error('[custom-cli:EMPTY] Custom CLI returned an empty response in JSON envelope.');
         }
+        return { content: unwrapped };
       }
     }
 
