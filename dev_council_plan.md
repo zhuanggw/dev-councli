@@ -125,9 +125,9 @@ dev-council/
 ## 5. 分里程碑开发路线（M1 – M5）
 
 ### Milestone 1：工程基建、配置热切与零配置多仓工作区
-- [ ] 搭建 TypeScript ESM + Vitest + 跨平台 CI 骨架与全局信号子进程清理器
-- [ ] 实现 `~/.dev-council/config.yaml`（预置 `agy` / `cursor` / `codex` / `claude` 订阅配置 + API 备选）及 `council init` / `model list` / `use`
-- [ ] 实现 `workspace.ts` 与 `task.ts`：单仓零配置、父目录三仓嗅探（Vue + Python + Go）、散落多仓 `council link`、`.dev-flow/<task>/` 与 `.git/info/exclude` 自动维护
+- [x] 搭建 TypeScript ESM + Vitest + 跨平台 CI 骨架与全局信号子进程清理器
+- [x] 实现 `~/.dev-council/config.yaml`（预置 `agy` / `cursor` / `codex` / `claude` 订阅配置 + API 备选）及 `council init` / `model list` / `use`
+- [x] 实现 `workspace.ts` 与 `task.ts`：单仓零配置、父目录三仓嗅探（Vue + Python + Go）、散落多仓 `council link`、`.dev-flow/<task>/` 与 `.git/info/exclude` 自动维护
 - **验收标准**：单仓、同父目录三仓、跨目录绑定三仓 3 种布局全部 0 配置/一次绑定即识别，且所有仓库 `git status` 完全干净。
 
 ### Milestone 2：Smart Context Pack 与增量秒级快检
