@@ -131,8 +131,8 @@ dev-council/
 - **验收标准**：单仓、同父目录三仓、跨目录绑定三仓 3 种布局全部 0 配置/一次绑定即识别，且所有仓库 `git status` 完全干净。
 
 ### Milestone 2：Smart Context Pack 与增量秒级快检
-- [ ] 实现 `context-pack.ts`：多仓联合 Diff、锁文件/生成物/敏感文件过滤、SaaS 高危标签置顶、变更文件关键上下文内联与字符预算控制
-- [ ] 实现 `fast-gates.ts`：按本次变更文件执行 Python / Go / Vue 秒级静态快检，支持可选项目级自定义门禁与 `--skip-gates`
+- [x] 实现 `context-pack.ts`：多仓联合 Diff、锁文件/生成物/敏感文件过滤、SaaS 高危标签置顶、变更文件关键上下文内联与字符预算控制
+- [x] 实现 `fast-gates.ts`：按本次变更文件执行 Python / Go / Vue 秒级静态快检，支持可选项目级自定义门禁与 `--skip-gates`
 - **验收标准**：测试验证 `.env*` / 锁文件 100% 剔除、`*.pb.go` 自动摘要、未改动文件的存量错误绝不阻塞快检。
 
 ### Milestone 3：订阅 CLI / API 适配器与并发容错调度
