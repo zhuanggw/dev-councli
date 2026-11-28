@@ -136,8 +136,8 @@ dev-council/
 - **验收标准**：测试验证 `.env*` / 锁文件 100% 剔除、`*.pb.go` 自动摘要、未改动文件的存量错误绝不阻塞快检。
 
 ### Milestone 3：订阅 CLI / API 适配器与并发容错调度
-- [ ] 独立实现 `agy.ts`、`cursor.ts`、`codex.ts`、`claude.ts`、`custom-cli.ts` 及 `api.ts`（含 3 工具只读微代理）
-- [ ] 实现 `adapters/index.ts`：并发池、`429/capacity` 退避重试、只读 `git status` 审计、`SIGINT/SIGTERM` 子进程回收
+- [x] 独立实现 `agy.ts`、`cursor.ts`、`codex.ts`、`claude.ts`、`custom-cli.ts` 及 `api.ts`（含 3 工具只读微代理）
+- [x] 实现 `adapters/index.ts`：并发池、`429/capacity` 退避重试、只读 `git status` 审计、`SIGINT/SIGTERM` 子进程回收
 - **验收标准**：Mock CLI 测试覆盖 4 大 CLI 参数与 JSON 解包、`DEV_COUNCIL_CHILD=1` 注入、脏写告警、单模型失败保留同伴结果并生成 `--only` 重试提示。
 
 ### Milestone 4：核心工作流命令、业务假设分级与 SaaS 模板集
