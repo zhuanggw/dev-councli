@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -50,7 +51,7 @@ export function getTaskManifestPath(workspaceRoot: string, taskId: string): stri
 
 /**
  * Resolves real canonical filesystem path when the target exists, falling back to `path.resolve`.
- * Normalizes trailing slashes and drive-letter casing on Windows for reliable map lookups.
+ * Uses `fs.realpathSync.native` so Windows 8.3 short paths (`RUNNER~1`) expand consistently.
  */
 export function canonicalizePath(targetPath: string): string {
   const resolved = path.resolve(targetPath);
@@ -68,4 +69,29 @@ export function normalizeComparablePath(p: string): string {
     return normalized[0]!.toUpperCase() + normalized.slice(1);
   }
   return normalized;
+}
+
+/**
+ * Writes UTF-8 text atomically via a sibling temporary file + `renameSync`
+ * so interrupted CLI invocations never leave half-written YAML/JSON files.
+ */
+export function atomicWriteFileSync(targetPath: string, content: string): void {
+  const dir = path.dirname(targetPath);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpName = `.${path.basename(targetPath)}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`;
+  const tmpPath = path.join(dir, tmpName);
+
+  try {
+    fs.writeFileSync(tmpPath, content, 'utf8');
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'EACCES')) {
+      fs.writeFileSync(targetPath, content, 'utf8');
+      fs.rmSync(tmpPath, { force: true });
+      return;
+    }
+    fs.rmSync(tmpPath, { force: true });
+    throw err;
+  }
 }

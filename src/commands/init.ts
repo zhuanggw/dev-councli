@@ -2,13 +2,6 @@ import type { Command } from 'commander';
 import { initConfig } from '../config.js';
 import { resolveWorkspace } from '../workspace.js';
 
-export interface InitCommandOptions {
-  force?: boolean;
-  json?: boolean;
-  cwd?: string;
-  homeDir?: string;
-}
-
 export function registerInitCommand(program: Command): void {
   program
     .command('init')

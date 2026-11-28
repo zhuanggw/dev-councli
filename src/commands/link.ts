@@ -78,9 +78,20 @@ export function registerLinkCommands(program: Command): void {
       const cwd = process.cwd();
 
       if (opts.clear || opts.unlink) {
+        const unlinkTargets = [...paths.map((p) => parsePositionalLinkArg(p).path)];
+        if (opts.frontend) unlinkTargets.push(opts.frontend);
+        if (opts.backend) unlinkTargets.push(opts.backend);
+        if (opts.go) unlinkTargets.push(opts.go);
+
+        if (!opts.clear && unlinkTargets.length === 0) {
+          throw new Error(
+            '`--unlink` requires at least one repository path. Use `council link --clear` to remove the entire linked workspace group.',
+          );
+        }
+
         const removed = unlinkRepositories(cwd, {
           clearAll: Boolean(opts.clear),
-          targetPaths: paths,
+          targetPaths: unlinkTargets,
         });
         const updatedWorkspace = resolveWorkspace(cwd, { ensureExclude: true });
         if (opts.json) {
@@ -92,7 +103,7 @@ export function registerLinkCommands(program: Command): void {
         process.stdout.write(
           removed
             ? 'Updated linked workspace bindings.\n'
-            : 'No linked workspace binding found for current directory.\n',
+            : 'No matching linked workspace binding found.\n',
         );
         printWorkspaceSummary(updatedWorkspace);
         return;

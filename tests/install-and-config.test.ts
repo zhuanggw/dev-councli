@@ -10,6 +10,7 @@ import {
   switchRoleModel,
 } from '../src/config.js';
 import { runCli } from '../src/index.js';
+import { getConfigFilePath } from '../src/paths.js';
 
 function captureStdout(fn: () => Promise<void>): Promise<string> {
   const chunks: string[] = [];
@@ -19,9 +20,11 @@ function captureStdout(fn: () => Promise<void>): Promise<string> {
     return true;
   }) as typeof process.stdout.write;
 
-  return fn().finally(() => {
-    process.stdout.write = origWrite;
-  }).then(() => chunks.join(''));
+  return fn()
+    .finally(() => {
+      process.stdout.write = origWrite;
+    })
+    .then(() => chunks.join(''));
 }
 
 describe('Milestone 1: Global Config Presets & Hot Model Switching', () => {
@@ -55,43 +58,66 @@ describe('Milestone 1: Global Config Presets & Hot Model Switching', () => {
     expect(adapters.has('claude')).toBe(true);
     expect(adapters.has('api')).toBe(true);
 
-    // Defaults strictly use subscription CLI models (zero API billing by default)
     const entries = listModelsView(res.config);
     const activeEntries = entries.filter((e) => e.activeRoles.length > 0);
     expect(activeEntries.every((e) => e.billingMode === 'subscription-cli')).toBe(true);
   });
 
+  it('gracefully ignores malformed or null entries in manually edited config.yaml', () => {
+    fs.mkdirSync(councilHome, { recursive: true });
+    fs.writeFileSync(
+      getConfigFilePath(councilHome),
+      [
+        'roles: ["unexpected-array"]',
+        'models:',
+        '  agy-neon: null',
+        '  broken-adapter:',
+        '    adapter: unknown-cli',
+        '    model: foo',
+        '  my-custom:',
+        '    adapter: custom-cli',
+        '    command: my-llm',
+        '    model: v1',
+        'defaults:',
+        '  maxRetries: -5',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const loaded = loadConfig(councilHome);
+    expect(loaded.roles.critic).toBe('agy-neon');
+    expect(loaded.models['agy-neon']?.adapter).toBe('agy');
+    expect(loaded.models['broken-adapter']).toBeUndefined();
+    expect(loaded.models['my-custom']?.adapter).toBe('custom-cli');
+    expect(loaded.defaults.maxRetries).toBe(2);
+    expect(() => listModelsView(loaded)).not.toThrow();
+  });
+
   it('hot-switches critic, judge, delta, and multi-model code_reviewers cleanly', () => {
     initConfig({ homeDir: councilHome });
 
-    // Switch critic
     const criticSwitch = switchRoleModel('critic', 'cursor-sonnet', councilHome);
     expect(criticSwitch.previous).toBe('agy-neon');
     expect(criticSwitch.current).toBe('cursor-sonnet');
 
-    // Switch judge -> also syncs delta when delta was tracking judge
     const judgeSwitch = switchRoleModel('judge', 'claude-opus', councilHome);
     expect(judgeSwitch.current).toBe('claude-opus');
     expect(judgeSwitch.alsoUpdatedDelta).toBe(true);
     expect(loadConfig(councilHome).roles.delta).toBe('claude-opus');
 
-    // Customize delta explicitly, then switch judge again -> preserves custom delta
     switchRoleModel('delta', 'cursor-opus', councilHome);
     const secondJudgeSwitch = switchRoleModel('judge', 'agy-opus', councilHome);
     expect(secondJudgeSwitch.alsoUpdatedDelta).toBe(false);
     expect(loadConfig(councilHome).roles.delta).toBe('cursor-opus');
 
-    // Switch code_reviewers via alias `code` with comma-separated models
     const codeSwitch = switchRoleModel('code', 'codex-gpt5, claude-sonnet, codex-gpt5', councilHome);
     expect(codeSwitch.role).toBe('code_reviewers');
     expect(codeSwitch.current).toEqual(['codex-gpt5', 'claude-sonnet']);
 
-    // Preserves customized roles when `initConfig` runs again without `--force`
     const reInit = initConfig({ homeDir: councilHome, force: false });
     expect(reInit.created).toBe(false);
     expect(reInit.config.roles.critic).toBe('cursor-sonnet');
 
-    // Validation errors on unknown role or unknown model
     expect(() => switchRoleModel('invalid-role', 'agy-neon', councilHome)).toThrow(/Unknown role/);
     expect(() => switchRoleModel('critic', 'non-existent-model', councilHome)).toThrow(
       /Unknown model/,
@@ -101,7 +127,7 @@ describe('Milestone 1: Global Config Presets & Hot Model Switching', () => {
     );
   });
 
-  it('executes CLI commands `init`, `model list`, `use`, `link`, and `project` end-to-end', async () => {
+  it('executes CLI commands `init`, `model list`, `use`, `link`, `--unlink`, and `project` end-to-end', async () => {
     const webDir = path.join(tmpRoot, 'web');
     const apiDir = path.join(tmpRoot, 'api');
     fs.mkdirSync(webDir, { recursive: true });
@@ -140,6 +166,11 @@ describe('Milestone 1: Global Config Presets & Hot Model Switching', () => {
     const parsedLink = JSON.parse(linkOut) as { mode: string; repos: Array<{ role: string }> };
     expect(parsedLink.mode).toBe('linked');
     expect(parsedLink.repos.map((r) => r.role)).toEqual(['frontend', 'backend']);
+
+    // Bare `--unlink` without path is rejected instead of clearing the whole group
+    await expect(runCli(['node', 'council', 'link', '--unlink'])).rejects.toThrow(
+      /--unlink.*requires at least one repository path/,
+    );
 
     const projectOut = await captureStdout(() =>
       runCli(['node', 'council', 'project', '--json']),

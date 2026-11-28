@@ -2,12 +2,15 @@ import fs from 'node:fs';
 import path from 'node:path';
 import YAML from 'yaml';
 import {
+  atomicWriteFileSync,
   getConfigFilePath,
   getCouncilHomeDir,
   getUserPromptsDir,
 } from './paths.js';
 import type {
+  AdapterKind,
   CouncilConfig,
+  CouncilDefaults,
   ModelDefinition,
   ModelListEntry,
   RoleSlotKey,
@@ -19,6 +22,30 @@ const CONFIG_HEADER_COMMENT = [
   ' Subscription-first CLI routing: defaults use local CLI subscriptions (0 API token billing).',
   ' Tip for Antigravity (`agy`): disable "Use AI Credits" / overage auto-billing in settings to prevent unexpected charges.',
 ].join('\n');
+
+const VALID_ADAPTER_KINDS = new Set<AdapterKind>([
+  'agy',
+  'cursor',
+  'codex',
+  'claude',
+  'custom-cli',
+  'api',
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isValidModelDefinition(value: unknown): value is ModelDefinition {
+  if (!isPlainObject(value)) return false;
+  if (typeof value.adapter !== 'string' || !VALID_ADAPTER_KINDS.has(value.adapter as AdapterKind)) {
+    return false;
+  }
+  if (typeof value.model !== 'string' || value.model.trim().length === 0) {
+    return false;
+  }
+  return true;
+}
 
 export function createDefaultModels(): Record<string, ModelDefinition> {
   return {
@@ -118,20 +145,48 @@ export function createDefaultConfig(): CouncilConfig {
   };
 }
 
+function normalizeDefaults(rawDefaults: unknown, fallback: CouncilDefaults): CouncilDefaults {
+  if (!isPlainObject(rawDefaults)) {
+    return fallback;
+  }
+  return {
+    maxRetries:
+      typeof rawDefaults.maxRetries === 'number' && Number.isFinite(rawDefaults.maxRetries) && rawDefaults.maxRetries >= 0
+        ? Math.floor(rawDefaults.maxRetries)
+        : fallback.maxRetries,
+    retryBaseDelayMs:
+      typeof rawDefaults.retryBaseDelayMs === 'number' && Number.isFinite(rawDefaults.retryBaseDelayMs) && rawDefaults.retryBaseDelayMs >= 0
+        ? Math.floor(rawDefaults.retryBaseDelayMs)
+        : fallback.retryBaseDelayMs,
+    contextBudgetChars:
+      typeof rawDefaults.contextBudgetChars === 'number' && Number.isFinite(rawDefaults.contextBudgetChars) && rawDefaults.contextBudgetChars > 0
+        ? Math.floor(rawDefaults.contextBudgetChars)
+        : fallback.contextBudgetChars,
+    protectAiCredits:
+      typeof rawDefaults.protectAiCredits === 'boolean'
+        ? rawDefaults.protectAiCredits
+        : fallback.protectAiCredits,
+  };
+}
+
 function normalizeLoadedConfig(raw: unknown): CouncilConfig {
   const defaults = createDefaultConfig();
-  if (!raw || typeof raw !== 'object') {
+  if (!isPlainObject(raw)) {
     return defaults;
   }
 
-  const record = raw as Partial<CouncilConfig>;
-  const mergedModels: Record<string, ModelDefinition> = {
-    ...defaults.models,
-    ...(record.models && typeof record.models === 'object' ? record.models : {}),
-  };
+  const mergedModels: Record<string, ModelDefinition> = { ...defaults.models };
+  if (isPlainObject(raw.models)) {
+    for (const [modelId, def] of Object.entries(raw.models)) {
+      if (modelId.trim() && isValidModelDefinition(def)) {
+        mergedModels[modelId.trim()] = def;
+      }
+    }
+  }
 
-  const rawRoles: Partial<RoleSlots> =
-    record.roles && typeof record.roles === 'object' ? record.roles : {};
+  const rawRoles: Partial<RoleSlots> = isPlainObject(raw.roles)
+    ? (raw.roles as Partial<RoleSlots>)
+    : {};
 
   const critic =
     typeof rawRoles.critic === 'string' && rawRoles.critic.trim()
@@ -160,10 +215,7 @@ function normalizeLoadedConfig(raw: unknown): CouncilConfig {
       code_reviewers: codeReviewers.length > 0 ? codeReviewers : defaults.roles.code_reviewers,
     },
     models: mergedModels,
-    defaults: {
-      ...defaults.defaults,
-      ...(record.defaults && typeof record.defaults === 'object' ? record.defaults : {}),
-    },
+    defaults: normalizeDefaults(raw.defaults, defaults.defaults),
   };
 }
 
@@ -187,7 +239,7 @@ export function saveConfig(config: CouncilConfig, overrideHomeDir?: string): str
 
   const doc = new YAML.Document(config);
   doc.commentBefore = CONFIG_HEADER_COMMENT;
-  fs.writeFileSync(configPath, doc.toString(), 'utf8');
+  atomicWriteFileSync(configPath, doc.toString());
   return configPath;
 }
 

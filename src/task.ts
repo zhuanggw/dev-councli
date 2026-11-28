@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  atomicWriteFileSync,
   getDevFlowDir,
   getTaskDir,
   getTaskManifestPath,
@@ -14,17 +15,19 @@ import {
 } from './types.js';
 import { ensureWorkspaceGitExcludes } from './workspace.js';
 
+const WINDOWS_RESERVED_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
 /**
  * Normalizes a human task name into a safe directory slug under `.dev-flow/<task>/`.
  * Preserves Unicode letters/digits (including Chinese characters), `-`, and `_`,
- * while blocking path traversal (`..`) and filesystem-reserved characters.
+ * while blocking path traversal (`..`), trailing dots, and Windows reserved device names.
  */
 export function sanitizeTaskId(rawTaskName: string): string {
   const trimmed = rawTaskName.trim();
   if (!trimmed) {
     throw new Error('Task name cannot be empty.');
   }
-  if (trimmed === '.' || trimmed === '..' || trimmed.includes('..')) {
+  if (trimmed === '.' || /(^|[/\\])\.\.([/\\]|$)/.test(trimmed)) {
     throw new Error(`Invalid task name "${rawTaskName}": path traversal segments are not allowed.`);
   }
 
@@ -32,10 +35,14 @@ export function sanitizeTaskId(rawTaskName: string): string {
     .replace(/[/\\:*?"<>|]+/g, '-')
     .replace(/\s+/g, '-')
     .replace(/-+/g, '-')
-    .replace(/^-|-$/g, '');
+    .replace(/^[.-]+|[.-]+$/g, '');
 
   if (!normalized || normalized === '.' || normalized === '..') {
     throw new Error(`Invalid task name "${rawTaskName}".`);
+  }
+
+  if (WINDOWS_RESERVED_NAMES.test(normalized)) {
+    throw new Error(`Invalid task name "${rawTaskName}": reserved system device name.`);
   }
 
   return normalized;
@@ -109,7 +116,7 @@ export function saveTask(workspaceRoot: string, manifest: TaskManifest): string 
 
   manifest.updatedAt = new Date().toISOString();
   const manifestPath = getTaskManifestPath(workspaceRoot, taskId);
-  fs.writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  atomicWriteFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
   return manifestPath;
 }
 
@@ -158,10 +165,18 @@ export function getTaskArtifactPath(
   artifactFilename: string,
 ): string {
   const taskId = sanitizeTaskId(rawTaskName);
-  if (artifactFilename.includes('..') || path.isAbsolute(artifactFilename)) {
+  const trimmedArtifact = artifactFilename.trim();
+  if (
+    !trimmedArtifact ||
+    trimmedArtifact === '.' ||
+    trimmedArtifact.includes('..') ||
+    trimmedArtifact.includes('/') ||
+    trimmedArtifact.includes('\\') ||
+    path.isAbsolute(trimmedArtifact)
+  ) {
     throw new Error(`Invalid artifact filename "${artifactFilename}".`);
   }
-  return path.join(getTaskDir(workspaceRoot, taskId), artifactFilename);
+  return path.join(getTaskDir(workspaceRoot, taskId), trimmedArtifact);
 }
 
 /**
@@ -175,10 +190,9 @@ export function writeDecisions(
 ): { filePath: string; manifest: TaskManifest } {
   const manifest = ensureTask(workspace, rawTaskName);
   const filePath = getTaskArtifactPath(workspace.rootDir, manifest.id, TASK_ARTIFACTS.decisions);
-  fs.writeFileSync(
+  atomicWriteFileSync(
     filePath,
     markdownContent.endsWith('\n') ? markdownContent : `${markdownContent}\n`,
-    'utf8',
   );
 
   const updated = updateTask(workspace.rootDir, manifest.id, {

@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
 import {
+  atomicWriteFileSync,
   canonicalizePath,
   DEV_FLOW_DIR_NAME,
   getDevFlowDir,
@@ -46,6 +47,14 @@ export interface GitDirs {
   commonGitDir: string;
 }
 
+function isExistingDirectory(dirPath: string): boolean {
+  try {
+    return fs.statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Resolves `.git` directory paths for both standard Git checkouts and Git worktrees/submodules
  * where `.git` is a text file containing `gitdir: <path>`.
@@ -69,7 +78,11 @@ export function resolveGitDirs(repoRoot: string): GitDirs | null {
       if (!match?.[1]) {
         return null;
       }
-      gitDir = path.resolve(repoRoot, match[1].trim());
+      const resolvedGitDir = path.resolve(repoRoot, match[1].trim());
+      if (!isExistingDirectory(resolvedGitDir)) {
+        return null;
+      }
+      gitDir = resolvedGitDir;
     } catch {
       return null;
     }
@@ -83,7 +96,10 @@ export function resolveGitDirs(repoRoot: string): GitDirs | null {
     try {
       const relCommon = fs.readFileSync(commonDirFile, 'utf8').trim();
       if (relCommon) {
-        commonGitDir = path.resolve(gitDir, relCommon);
+        const candidateCommon = path.resolve(gitDir, relCommon);
+        if (isExistingDirectory(candidateCommon)) {
+          commonGitDir = candidateCommon;
+        }
       }
     } catch {
       // Keep gitDir as commonGitDir
@@ -184,7 +200,6 @@ function ensureExcludeInGitDir(gitInfoRoot: string): boolean {
     return false;
   }
 
-  fs.mkdirSync(path.dirname(excludeFilePath), { recursive: true });
   let existing = '';
   if (fs.existsSync(excludeFilePath)) {
     existing = fs.readFileSync(excludeFilePath, 'utf8');
@@ -197,7 +212,7 @@ function ensureExcludeInGitDir(gitInfoRoot: string): boolean {
         ? '\n'
         : '\n\n';
   const block = `${prefix}${EXCLUDE_MARKER_COMMENT}\n${EXCLUDE_PATTERNS.join('\n')}\n`;
-  fs.writeFileSync(excludeFilePath, existing + block, 'utf8');
+  atomicWriteFileSync(excludeFilePath, existing + block);
   return true;
 }
 
@@ -265,12 +280,6 @@ export function classifyRepo(repoRoot: string, roleOverride?: RepoRole): Workspa
   } else if (hasVue) {
     role = 'frontend';
     stack = 'vue';
-  } else if (hasGo) {
-    role = 'go-service';
-    stack = 'go';
-  } else if (hasPython) {
-    role = 'backend';
-    stack = 'python';
   } else {
     role = 'repo';
     stack = hasNode ? 'node' : 'other';
@@ -331,11 +340,7 @@ export function scanChildGitRepos(parentDir: string): WorkspaceRepo[] {
     const childPath = path.join(canonicalParent, entry.name);
     let isDir = entry.isDirectory();
     if (!isDir && entry.isSymbolicLink()) {
-      try {
-        isDir = fs.statSync(childPath).isDirectory();
-      } catch {
-        isDir = false;
-      }
+      isDir = isExistingDirectory(childPath);
     }
     if (!isDir) continue;
 
@@ -359,18 +364,22 @@ export function loadWorkspaceRegistry(overrideHomeDir?: string): WorkspaceRegist
     }
     return {
       version: 1,
-      groups: parsed.groups.map((g) => ({
-        id: String(g.id),
-        name: String(g.name),
-        primaryRoot: canonicalizePath(g.primaryRoot),
-        repos: Array.isArray(g.repos)
-          ? g.repos.map((r) => ({
-              path: canonicalizePath(r.path),
-              ...(r.roleOverride ? { roleOverride: r.roleOverride } : {}),
-            }))
-          : [],
-        updatedAt: String(g.updatedAt ?? new Date().toISOString()),
-      })),
+      groups: parsed.groups
+        .filter((g): g is LinkedWorkspaceGroup => Boolean(g && typeof g === 'object' && typeof g.primaryRoot === 'string'))
+        .map((g) => ({
+          id: String(g.id),
+          name: String(g.name),
+          primaryRoot: canonicalizePath(g.primaryRoot),
+          repos: Array.isArray(g.repos)
+            ? g.repos
+                .filter((r): r is LinkedRepoEntry => Boolean(r && typeof r === 'object' && typeof r.path === 'string'))
+                .map((r) => ({
+                  path: canonicalizePath(r.path),
+                  ...(r.roleOverride ? { roleOverride: r.roleOverride } : {}),
+                }))
+            : [],
+          updatedAt: String(g.updatedAt ?? new Date().toISOString()),
+        })),
     };
   } catch {
     return { version: 1, groups: [] };
@@ -382,19 +391,18 @@ export function saveWorkspaceRegistry(
   overrideHomeDir?: string,
 ): string {
   const registryPath = getWorkspacesRegistryPath(overrideHomeDir);
-  fs.mkdirSync(path.dirname(registryPath), { recursive: true });
   const doc = new YAML.Document(registry);
   doc.commentBefore = ' dev-council Linked Multi-Repo Workspace Registry (managed via `council link`)';
-  fs.writeFileSync(registryPath, doc.toString(), 'utf8');
+  atomicWriteFileSync(registryPath, doc.toString());
   return registryPath;
 }
 
-function findMatchingLinkedGroup(
+function findMatchingLinkedGroups(
   registry: WorkspaceRegistry,
   candidatePaths: string[],
-): LinkedWorkspaceGroup | undefined {
+): LinkedWorkspaceGroup[] {
   const candidateSet = new Set(candidatePaths.map((p) => canonicalizePath(p)));
-  return registry.groups.find(
+  return registry.groups.filter(
     (group) =>
       candidateSet.has(group.primaryRoot) ||
       group.repos.some((entry) => candidateSet.has(entry.path)),
@@ -422,7 +430,8 @@ export function ensureWorkspaceGitExcludes(workspace: WorkspaceInfo): void {
 }
 
 /**
- * Binds scattered multi-repo paths (`council link`) into a persistent workspace group
+ * Binds scattered multi-repo paths (`council link`) into a persistent workspace group,
+ * coalescing any overlapping groups so a repository never belongs to two groups at once,
  * and immediately configures `.git/info/exclude` across all participating repositories.
  */
 export function linkRepositories(
@@ -440,7 +449,6 @@ export function linkRepositories(
 
   const repoEntriesMap = new Map<string, LinkedRepoEntry>();
 
-  // Automatically include the current workspace repo if `cwd` is inside a Git repo
   if (enclosingCurrentRepo) {
     repoEntriesMap.set(enclosingCurrentRepo, { path: enclosingCurrentRepo });
   }
@@ -467,20 +475,31 @@ export function linkRepositories(
 
   const registry = loadWorkspaceRegistry(options?.homeDir);
   const allCandidatePaths = [anchorRoot, ...Array.from(repoEntriesMap.keys())];
-  const existingGroup = findMatchingLinkedGroup(registry, allCandidatePaths);
+  const matchingGroups = findMatchingLinkedGroups(registry, allCandidatePaths);
 
-  if (existingGroup) {
-    for (const prevEntry of existingGroup.repos) {
-      if (!repoEntriesMap.has(prevEntry.path) && fs.existsSync(prevEntry.path) && resolveGitDirs(prevEntry.path)) {
-        repoEntriesMap.set(prevEntry.path, prevEntry);
+  if (matchingGroups.length > 0) {
+    const primaryGroup = matchingGroups[0]!;
+    // Merge valid repos from all overlapping groups into primaryGroup, preserving explicit overrides
+    for (const group of matchingGroups) {
+      for (const prevEntry of group.repos) {
+        if (!repoEntriesMap.has(prevEntry.path) && resolveGitDirs(prevEntry.path)) {
+          repoEntriesMap.set(prevEntry.path, prevEntry);
+        }
       }
     }
-    existingGroup.primaryRoot = anchorRoot;
+
+    primaryGroup.primaryRoot = anchorRoot;
     if (options?.name) {
-      existingGroup.name = options.name;
+      primaryGroup.name = options.name;
     }
-    existingGroup.repos = Array.from(repoEntriesMap.values());
-    existingGroup.updatedAt = new Date().toISOString();
+    primaryGroup.repos = Array.from(repoEntriesMap.values());
+    primaryGroup.updatedAt = new Date().toISOString();
+
+    // Remove secondary overlapping groups so no repository has ambiguous membership
+    if (matchingGroups.length > 1) {
+      const secondaryIds = new Set(matchingGroups.slice(1).map((g) => g.id));
+      registry.groups = registry.groups.filter((g) => !secondaryIds.has(g.id));
+    }
   } else {
     const groupId = crypto
       .createHash('sha1')
@@ -504,6 +523,15 @@ export function unlinkRepositories(
   cwd: string,
   options?: { homeDir?: string; targetPaths?: string[]; clearAll?: boolean },
 ): boolean {
+  const clearAll = Boolean(options?.clearAll);
+  const targetPaths = options?.targetPaths ?? [];
+
+  if (!clearAll && targetPaths.length === 0) {
+    throw new Error(
+      'Specify at least one repository path to unlink, or pass `clearAll: true` (`council link --clear`) to remove the entire workspace group.',
+    );
+  }
+
   const canonicalCwd = canonicalizePath(cwd);
   const enclosingCurrentRepo = findEnclosingGitRoot(canonicalCwd);
   const candidates = enclosingCurrentRepo ? [canonicalCwd, enclosingCurrentRepo] : [canonicalCwd];
@@ -519,7 +547,7 @@ export function unlinkRepositories(
     return false;
   }
 
-  if (options?.clearAll || !options?.targetPaths || options.targetPaths.length === 0) {
+  if (clearAll) {
     registry.groups.splice(groupIndex, 1);
     saveWorkspaceRegistry(registry, options?.homeDir);
     return true;
@@ -527,16 +555,24 @@ export function unlinkRepositories(
 
   const group = registry.groups[groupIndex]!;
   const toRemove = new Set(
-    options.targetPaths.map((p) => {
+    targetPaths.map((p) => {
       const resolved = path.resolve(cwd, p);
       return findEnclosingGitRoot(resolved) ?? canonicalizePath(resolved);
     }),
   );
 
+  const beforeLen = group.repos.length;
   group.repos = group.repos.filter((entry) => !toRemove.has(entry.path));
+  if (group.repos.length === beforeLen) {
+    return false;
+  }
+
   if (group.repos.length <= 1) {
     registry.groups.splice(groupIndex, 1);
   } else {
+    if (toRemove.has(group.primaryRoot) && group.repos[0]) {
+      group.primaryRoot = group.repos[0].path;
+    }
     group.updatedAt = new Date().toISOString();
   }
 
@@ -553,8 +589,8 @@ export interface ResolveWorkspaceOptions {
 /**
  * Zero-config workspace discovery supporting all 3 layouts:
  * 1. `linked`: Scattered multi-repo bound via `council link` (`~/.dev-council/workspaces.yaml`)
- * 2. `single`: Current directory (or enclosing parent) is a single Git repository
- * 3. `parent-multi`: Current directory is a workspace folder containing 1st-level Git sub-repos (Vue + Python + Go)
+ * 2. `single`: Current directory or enclosing parent is a single Git repository (prevents submodules inside a repo from dirtying parent status)
+ * 3. `parent-multi`: Non-repo parent directory containing 1st-level Git sub-repos (Vue + Python + Go)
  */
 export function resolveWorkspace(
   cwd: string = process.cwd(),
@@ -567,12 +603,12 @@ export function resolveWorkspace(
   // 1. Check persistent scattered multi-repo registry (`council link`)
   const registry = loadWorkspaceRegistry(options?.homeDir);
   const candidates = enclosingRepo ? [canonicalCwd, enclosingRepo] : [canonicalCwd];
-  const linkedGroup = findMatchingLinkedGroup(registry, candidates);
+  const linkedGroup = findMatchingLinkedGroups(registry, candidates)[0];
 
   if (linkedGroup) {
     const validRepos: WorkspaceRepo[] = [];
     for (const entry of linkedGroup.repos) {
-      if (fs.existsSync(entry.path) && resolveGitDirs(entry.path)) {
+      if (resolveGitDirs(entry.path)) {
         validRepos.push(classifyRepo(entry.path, entry.roleOverride));
       }
     }
@@ -593,13 +629,13 @@ export function resolveWorkspace(
     }
   }
 
-  // 2. Direct single-repo root at `cwd`
-  if (resolveGitDirs(canonicalCwd)) {
+  // 2. Single Git repository (at `cwd` or enclosing parent directory, keeping submodules inside a repo clean)
+  if (enclosingRepo) {
     const workspace: WorkspaceInfo = {
       mode: 'single',
-      rootDir: canonicalCwd,
-      devFlowDir: getDevFlowDir(canonicalCwd),
-      repos: [classifyRepo(canonicalCwd)],
+      rootDir: enclosingRepo,
+      devFlowDir: getDevFlowDir(enclosingRepo),
+      repos: [classifyRepo(enclosingRepo)],
     };
     if (ensureExclude) {
       ensureWorkspaceGitExcludes(workspace);
@@ -622,21 +658,7 @@ export function resolveWorkspace(
     return workspace;
   }
 
-  // 4. Subdirectory inside a single Git repository
-  if (enclosingRepo) {
-    const workspace: WorkspaceInfo = {
-      mode: 'single',
-      rootDir: enclosingRepo,
-      devFlowDir: getDevFlowDir(enclosingRepo),
-      repos: [classifyRepo(enclosingRepo)],
-    };
-    if (ensureExclude) {
-      ensureWorkspaceGitExcludes(workspace);
-    }
-    return workspace;
-  }
-
-  // 5. Non-Git folder fallback
+  // 4. Non-Git folder fallback
   return {
     mode: 'none',
     rootDir: canonicalCwd,

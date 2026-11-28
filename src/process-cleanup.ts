@@ -1,8 +1,7 @@
 import { execFileSync, type ChildProcess } from 'node:child_process';
 
 const activeChildren = new Set<ChildProcess>();
-let handlersInstalled = false;
-let cleanupInProgress = false;
+let defaultHandlersUninstall: (() => void) | null = null;
 
 /**
  * Registers a spawned child process so that `Ctrl+C` (`SIGINT`), `SIGTERM`,
@@ -26,7 +25,7 @@ export function registerChildProcess(child: ChildProcess): () => void {
 export function getTrackedChildPids(): number[] {
   const pids: number[] = [];
   for (const child of activeChildren) {
-    if (typeof child.pid === 'number' && child.exitCode === null && !child.killed) {
+    if (typeof child.pid === 'number' && child.exitCode === null) {
       pids.push(child.pid);
     }
   }
@@ -57,8 +56,8 @@ export function killProcessTree(pid: number, signal: NodeJS.Signals = 'SIGTERM')
     return;
   }
 
-  // On POSIX: try killing the process group (-pid) first (works when spawned with `detached: true`),
-  // and also signal any direct children discovered via pgrep as a belt-and-suspenders fallback.
+  // On POSIX: discover descendants first (before signaling changes parent links),
+  // signal the process group (-pid), and also signal individual descendants + root PID.
   const descendantPids = findPosixDescendantPids(pid);
 
   try {
@@ -116,15 +115,21 @@ function findPosixDescendantPids(rootPid: number): number[] {
 
 /**
  * Terminates all currently tracked child process trees.
- * Returns the number of root child processes signaled.
+ * Keeps still-running processes registered on graceful signals (`SIGTERM`) so a follow-up
+ * `SIGKILL` (second `Ctrl+C` or `process.on('exit')`) can force-kill stubborn children
+ * that trap and ignore `SIGTERM`.
  */
 export function cleanupAllChildProcesses(signal: NodeJS.Signals = 'SIGTERM'): number {
   const snapshot = Array.from(activeChildren);
-  activeChildren.clear();
 
   let count = 0;
   for (const child of snapshot) {
-    if (typeof child.pid === 'number' && child.exitCode === null) {
+    if (child.exitCode !== null) {
+      activeChildren.delete(child);
+      continue;
+    }
+
+    if (typeof child.pid === 'number') {
       killProcessTree(child.pid, signal);
       count += 1;
     } else {
@@ -133,6 +138,10 @@ export function cleanupAllChildProcesses(signal: NodeJS.Signals = 'SIGTERM'): nu
       } catch {
         // Ignore already-dead child
       }
+    }
+
+    if (signal === 'SIGKILL') {
+      activeChildren.delete(child);
     }
   }
   return count;
@@ -144,25 +153,24 @@ export interface SignalHandlerOptions {
 }
 
 /**
- * Installs global `SIGINT`, `SIGTERM`, `SIGHUP`, and `exit` cleanup hooks once per process.
- * Returns an uninstall function for clean test teardown.
+ * Installs global `SIGINT`, `SIGTERM`, `SIGHUP`, and `exit` cleanup hooks.
+ * Returns an idempotent uninstall function for clean test teardown.
  */
 export function installGlobalSignalHandlers(options?: SignalHandlerOptions): () => void {
-  if (handlersInstalled && !options?.onTerminate) {
-    return () => {};
+  const isCustomHandler = Boolean(options?.onTerminate);
+  if (!isCustomHandler && defaultHandlersUninstall) {
+    return defaultHandlersUninstall;
   }
 
+  let terminationSignaled = false;
+
   const handleSignal = (signal: NodeJS.Signals, exitCode: number): void => {
-    if (cleanupInProgress) {
-      // Second Ctrl+C forces SIGKILL cleanup immediately
+    if (terminationSignaled) {
+      // Second signal escalates immediately to SIGKILL
       cleanupAllChildProcesses('SIGKILL');
-      return;
-    }
-    cleanupInProgress = true;
-    try {
+    } else {
+      terminationSignaled = true;
       cleanupAllChildProcesses('SIGTERM');
-    } finally {
-      cleanupInProgress = false;
     }
 
     if (options?.onTerminate) {
@@ -185,15 +193,22 @@ export function installGlobalSignalHandlers(options?: SignalHandlerOptions): () 
     process.on('SIGHUP', onSigHup);
   }
   process.on('exit', onExit);
-  handlersInstalled = true;
 
-  return (): void => {
+  const uninstall = (): void => {
     process.off('SIGINT', onSigInt);
     process.off('SIGTERM', onSigTerm);
     if (process.platform !== 'win32') {
       process.off('SIGHUP', onSigHup);
     }
     process.off('exit', onExit);
-    handlersInstalled = false;
+    if (!isCustomHandler && defaultHandlersUninstall === uninstall) {
+      defaultHandlersUninstall = null;
+    }
   };
+
+  if (!isCustomHandler) {
+    defaultHandlersUninstall = uninstall;
+  }
+
+  return uninstall;
 }

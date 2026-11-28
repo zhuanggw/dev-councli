@@ -41,7 +41,6 @@ describe('Milestone 1: Global Signal Forwarding & Anti-Orphan Process Tree Clean
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dev-council-proc-'));
     const pidFile = path.join(tmpDir, 'grandchild.pid');
 
-    // Child script spawns a long-sleeping grandchild process and writes grandchild PID to disk
     const childScript = `
       const { spawn } = require('node:child_process');
       const fs = require('node:fs');
@@ -81,30 +80,51 @@ describe('Milestone 1: Global Signal Forwarding & Anti-Orphan Process Tree Clean
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
-  it('cleans up tracked children when SIGINT handler fires', async () => {
-    let capturedExit: { code: number; signal: NodeJS.Signals } | null = null;
+  it('retains stubborn SIGTERM-ignoring children so second SIGINT / exit SIGKILL still kills them', async () => {
+    if (process.platform === 'win32') {
+      // On Windows, taskkill /T /F already force-terminates on the first cleanup call
+      return;
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dev-council-sigterm-'));
+    const readyFile = path.join(tmpDir, 'ready');
+
+    const stubbornScript = `
+      const fs = require('node:fs');
+      process.on('SIGTERM', () => {});
+      fs.writeFileSync(${JSON.stringify(readyFile)}, 'ok', 'utf8');
+      setInterval(() => {}, 1000);
+    `;
+
+    const events: Array<{ code: number; signal: NodeJS.Signals }> = [];
     const uninstall = installGlobalSignalHandlers({
       onTerminate: (code, signal) => {
-        capturedExit = { code, signal };
+        events.push({ code, signal });
       },
     });
 
     try {
-      const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-        detached: process.platform !== 'win32',
+      const child = spawn(process.execPath, ['-e', stubbornScript], {
+        detached: true,
         stdio: 'ignore',
       });
       registerChildProcess(child);
-      const childPid = child.pid!;
-      expect(isPidAlive(childPid)).toBe(true);
+      const pid = child.pid!;
 
+      expect(await waitForCondition(() => fs.existsSync(readyFile))).toBe(true);
+
+      // First SIGINT sends SIGTERM; child ignores SIGTERM, so it MUST remain tracked!
       process.emit('SIGINT', 'SIGINT');
+      expect(events).toHaveLength(1);
+      expect(getTrackedChildPids()).toContain(pid);
 
-      expect(capturedExit).toEqual({ code: 130, signal: 'SIGINT' });
-      const dead = await waitForCondition(() => !isPidAlive(childPid));
-      expect(dead).toBe(true);
+      // Second SIGINT escalates to SIGKILL and kills the stubborn child
+      process.emit('SIGINT', 'SIGINT');
+      expect(events).toHaveLength(2);
+      expect(await waitForCondition(() => !isPidAlive(pid))).toBe(true);
     } finally {
       uninstall();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
