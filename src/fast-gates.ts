@@ -1,6 +1,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
+import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
@@ -23,6 +24,7 @@ import type {
 } from './types.js';
 
 const DEFAULT_GATE_TIMEOUT_SEC = 30;
+const MAX_CAPTURED_OUTPUT_CHARS = 256 * 1024;
 const PROJECT_CONFIG_FILENAMES = ['.dev-council.yaml', '.dev-council.yml'];
 
 const VOID_HTML_TAGS = new Set([
@@ -42,22 +44,10 @@ const VOID_HTML_TAGS = new Set([
   'wbr',
 ]);
 
-const REGEX_PRECEDING_KEYWORDS = new Set([
-  'return',
-  'throw',
-  'case',
-  'in',
-  'of',
-  'instanceof',
-  'typeof',
-  'void',
-  'delete',
-  'new',
-  'await',
-  'yield',
-  'else',
-  'do',
-]);
+const PYTHON_VERSION_CHECK_ARGS = [
+  '-c',
+  'import sys; sys.exit(0 if sys.version_info >= (3, 6) else 1)',
+];
 
 const PYTHON_SYNTAX_CHECK_SCRIPT = [
   'import os, py_compile, sys, tempfile',
@@ -81,8 +71,6 @@ interface CommandExecResult {
   timedOut: boolean;
   spawnError?: string;
 }
-
-const MAX_CAPTURED_OUTPUT_CHARS = 256 * 1024;
 
 function runSubprocessAsync(
   command: string,
@@ -190,20 +178,23 @@ function commandExists(command: string, args: string[], cwd: string): boolean {
   }
 }
 
+function isRegularFile(absPath: string): boolean {
+  try {
+    return fs.statSync(absPath).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function findLocalBinary(repoPath: string, candidates: string[]): string | null {
   for (const rel of candidates) {
     const full = path.join(repoPath, rel);
-    if (fs.existsSync(full)) {
+    if (isRegularFile(full)) {
       return full;
     }
   }
   return null;
 }
-
-const PYTHON_VERSION_CHECK_ARGS = [
-  '-c',
-  'import sys; sys.exit(0 if sys.version_info >= (3, 6) else 1)',
-];
 
 function resolvePythonExecutable(repoPath: string): string | null {
   const local = findLocalBinary(repoPath, [
@@ -271,265 +262,129 @@ export function loadProjectGatesConfig(dirPath: string): ProjectGatesConfig {
   return { disableBuiltin: [], customGates: [] };
 }
 
+interface TypeScriptCompilerLike {
+  transpileModule: (
+    input: string,
+    transpileOptions: {
+      fileName?: string;
+      reportDiagnostics?: boolean;
+      compilerOptions?: Record<string, unknown>;
+    },
+  ) => {
+    diagnostics?: Array<{
+      messageText: string | { messageText: string };
+      file?: { getLineAndCharacterOfPosition: (pos: number) => { line: number } };
+      start?: number;
+    }>;
+  };
+  flattenDiagnosticMessageText?: (msg: unknown, newLine: string) => string;
+}
+
+interface VueCompilerSfcLike {
+  parse: (
+    source: string,
+    options?: { filename?: string },
+  ) => {
+    descriptor: {
+      template: { content: string; loc: { start: { line: number } } } | null;
+      script: { content: string; lang?: string; loc: { start: { line: number } } } | null;
+      scriptSetup: { content: string; lang?: string; loc: { start: { line: number } } } | null;
+    };
+    errors: Array<Error | { message: string; loc?: { start?: { line?: number } } }>;
+  };
+  compileTemplate?: (options: {
+    source: string;
+    filename: string;
+    id: string;
+  }) => {
+    errors: Array<Error | string | { message: string }>;
+  };
+}
+
+function tryResolveModuleFromRepo<T>(repoPath: string, pkgName: string): T | null {
+  try {
+    const repoRequire = createRequire(path.join(repoPath, 'package.json'));
+    return repoRequire(pkgName) as T;
+  } catch {
+    try {
+      const fallbackRequire = createRequire(import.meta.url);
+      return fallbackRequire(pkgName) as T;
+    } catch {
+      return null;
+    }
+  }
+}
+
 /**
- * Zero-dependency lexical & balanced-delimiter syntax checker for TypeScript / JavaScript.
- * Detects unterminated strings, template literals, block comments, and mismatched or unclosed
- * `()`, `[]`, `{}` while properly handling comments, nested `${...}` expressions, and regexes.
+ * Checks TypeScript syntax (single-file AST parse diagnostics only; never checks cross-file
+ * imports or legacy type debt) using the official `typescript` package when available.
  */
-export function validateJsTsLexicalSyntax(
+export function checkTypeScriptSyntax(
   source: string,
   fileLabel: string,
+  repoPath: string,
   lineOffset = 0,
   isTsx = false,
 ): string[] {
-  const errors: string[] = [];
-  const stack: Array<{ open: string; expected: string; line: number }> = [];
-  const templateBraceDepths: number[] = [];
-
-  let line = 1;
-  let i = 0;
-  let prevTokenType: 'value' | 'operator' = 'operator';
-
-  const len = source.length;
-
-  const isIdentStart = (ch: string): boolean => /[A-Za-z_$]/.test(ch);
-  const isIdentPart = (ch: string): boolean => /[A-Za-z0-9_$]/.test(ch);
-
-  const scanTemplateSegment = (): boolean => {
-    while (i < len) {
-      const ch = source[i]!;
-      if (ch === '\\') {
-        if (source[i + 1] === '\n') line += 1;
-        i += 2;
-        continue;
-      }
-      if (ch === '`') {
-        i += 1;
-        prevTokenType = 'value';
-        return true;
-      }
-      if (ch === '$' && source[i + 1] === '{') {
-        templateBraceDepths.push(stack.length);
-        stack.push({ open: '${', expected: '}', line: line + lineOffset });
-        i += 2;
-        prevTokenType = 'operator';
-        return true;
-      }
-      if (ch === '\n') {
-        line += 1;
-      }
-      i += 1;
-    }
-    return false;
-  };
-
-  while (i < len) {
-    const ch = source[i]!;
-    const next = source[i + 1];
-
-    if (ch === '\n') {
-      line += 1;
-      i += 1;
-      continue;
-    }
-
-    if (/\s/.test(ch)) {
-      i += 1;
-      continue;
-    }
-
-    // Single-line comment
-    if (ch === '/' && next === '/') {
-      i += 2;
-      while (i < len && source[i] !== '\n') i += 1;
-      continue;
-    }
-
-    // Block comment
-    if (ch === '/' && next === '*') {
-      const startLine = line + lineOffset;
-      i += 2;
-      let closed = false;
-      while (i < len) {
-        if (source[i] === '\n') line += 1;
-        if (source[i] === '*' && source[i + 1] === '/') {
-          i += 2;
-          closed = true;
-          break;
-        }
-        i += 1;
-      }
-      if (!closed) {
-        errors.push(`${fileLabel}:${startLine}: Unterminated block comment`);
-        return errors;
-      }
-      continue;
-    }
-
-    // String literals
-    if (ch === '\'' || ch === '"') {
-      const quote = ch;
-      const startLine = line + lineOffset;
-      i += 1;
-      let closed = false;
-      while (i < len) {
-        const c = source[i]!;
-        if (c === '\\') {
-          if (source[i + 1] === '\n') line += 1;
-          i += 2;
-          continue;
-        }
-        if (c === '\n') {
-          errors.push(`${fileLabel}:${startLine}: Unterminated string literal`);
-          line += 1;
-          i += 1;
-          closed = true;
-          break;
-        }
-        if (c === quote) {
-          i += 1;
-          closed = true;
-          break;
-        }
-        i += 1;
-      }
-      if (!closed) {
-        errors.push(`${fileLabel}:${startLine}: Unterminated string literal`);
-        return errors;
-      }
-      prevTokenType = 'value';
-      continue;
-    }
-
-    // Template literal
-    if (ch === '`') {
-      const startLine = line + lineOffset;
-      i += 1;
-      if (!scanTemplateSegment()) {
-        errors.push(`${fileLabel}:${startLine}: Unterminated template literal`);
-        return errors;
-      }
-      continue;
-    }
-
-    // Regex literal (when `/` follows an operator/keyword, and not JSX closing tag in TSX)
-    if (ch === '/' && prevTokenType === 'operator' && !isTsx) {
-      const startLine = line + lineOffset;
-      let j = i + 1;
-      let inCharClass = false;
-      let closed = false;
-      while (j < len) {
-        const c = source[j]!;
-        if (c === '\\') {
-          j += 2;
-          continue;
-        }
-        if (c === '\n') {
-          break;
-        }
-        if (c === '[') {
-          inCharClass = true;
-        } else if (c === ']') {
-          inCharClass = false;
-        } else if (c === '/' && !inCharClass) {
-          closed = true;
-          j += 1;
-          while (j < len && /[a-z]/i.test(source[j]!)) j += 1;
-          break;
-        }
-        j += 1;
-      }
-      if (closed) {
-        i = j;
-        prevTokenType = 'value';
-        continue;
-      }
-      // If not closed before EOL, treat as syntax error only if clearly not a division
-      if (next !== ' ' && next !== '\t' && next !== '=') {
-        errors.push(`${fileLabel}:${startLine}: Unterminated regular expression literal`);
-        return errors;
-      }
-    }
-
-    // Opening brackets
-    if (ch === '(' || ch === '[' || ch === '{') {
-      const expected = ch === '(' ? ')' : ch === '[' ? ']' : '}';
-      stack.push({ open: ch, expected, line: line + lineOffset });
-      prevTokenType = 'operator';
-      i += 1;
-      continue;
-    }
-
-    // Closing brackets
-    if (ch === ')' || ch === ']' || ch === '}') {
-      const top = stack.pop();
-      if (!top) {
-        errors.push(`${fileLabel}:${line + lineOffset}: Unexpected closing "${ch}"`);
-        return errors;
-      }
-      if (top.expected !== ch) {
-        errors.push(
-          `${fileLabel}:${line + lineOffset}: Mismatched "${ch}" (expected "${top.expected}" to close "${top.open}" opened at line ${top.line})`,
-        );
-        return errors;
-      }
-      i += 1;
-      if (
-        ch === '}' &&
-        templateBraceDepths.length > 0 &&
-        templateBraceDepths[templateBraceDepths.length - 1] === stack.length
-      ) {
-        templateBraceDepths.pop();
-        const resumeLine = line + lineOffset;
-        if (!scanTemplateSegment()) {
-          errors.push(`${fileLabel}:${resumeLine}: Unterminated template literal`);
-          return errors;
-        }
-        continue;
-      }
-      prevTokenType = ch === '}' ? 'operator' : 'value';
-      continue;
-    }
-
-    // Identifiers & keywords
-    if (isIdentStart(ch)) {
-      const start = i;
-      i += 1;
-      while (i < len && isIdentPart(source[i]!)) i += 1;
-      const word = source.slice(start, i);
-      prevTokenType = REGEX_PRECEDING_KEYWORDS.has(word) ? 'operator' : 'value';
-      continue;
-    }
-
-    // Numbers
-    if (/[0-9]/.test(ch)) {
-      i += 1;
-      while (i < len && /[0-9a-fA-FxXoObBn._]/.test(source[i]!)) i += 1;
-      prevTokenType = 'value';
-      continue;
-    }
-
-    // Other operators / punctuation
-    prevTokenType = 'operator';
-    i += 1;
+  const ts = tryResolveModuleFromRepo<TypeScriptCompilerLike>(repoPath, 'typescript');
+  if (!ts || typeof ts.transpileModule !== 'function') {
+    return [];
   }
 
-  if (stack.length > 0) {
-    const unclosed = stack[stack.length - 1]!;
-    errors.push(
-      `${fileLabel}:${unclosed.line}: Unclosed "${unclosed.open}" (expected "${unclosed.expected}")`,
-    );
+  const res = ts.transpileModule(source, {
+    fileName: isTsx ? `${fileLabel}.tsx` : `${fileLabel}.ts`,
+    reportDiagnostics: true,
+    compilerOptions: {
+      target: 99, // ESNext
+      ...(isTsx ? { jsx: 1 } : {}), // JsxEmit.Preserve = 1
+    },
+  });
+
+  if (!res.diagnostics || res.diagnostics.length === 0) {
+    return [];
   }
 
-  return errors;
+  return res.diagnostics.map((diag) => {
+    const line =
+      diag.file && typeof diag.start === 'number'
+        ? diag.file.getLineAndCharacterOfPosition(diag.start).line + 1 + lineOffset
+        : 1 + lineOffset;
+    const msg =
+      typeof ts.flattenDiagnosticMessageText === 'function'
+        ? ts.flattenDiagnosticMessageText(diag.messageText, ' ')
+        : typeof diag.messageText === 'string'
+          ? diag.messageText
+          : diag.messageText.messageText;
+    return `${fileLabel}:${line}: ${msg}`;
+  });
 }
 
-interface VueSfcBlock {
-  tag: 'template' | 'script' | 'style';
-  attrs: string;
-  content: string;
-  openLine: number;
-  contentStartLine: number;
+async function checkPlainJavaScriptSyntax(
+  source: string,
+  fileLabel: string,
+  timeoutMs: number,
+): Promise<string[]> {
+  const tmpFile = path.join(
+    os.tmpdir(),
+    `dev-council-chk-${process.pid}-${crypto.randomBytes(4).toString('hex')}.mjs`,
+  );
+  try {
+    fs.writeFileSync(tmpFile, source, 'utf8');
+    const res = await runSubprocessAsync(process.execPath, ['--check', tmpFile], {
+      cwd: os.tmpdir(),
+      timeoutMs,
+    });
+    if (res.exitCode !== 0) {
+      const errMsg = (res.stderr || res.stdout || 'JavaScript syntax error').replaceAll(
+        tmpFile,
+        fileLabel,
+      );
+      return [errMsg];
+    }
+    return [];
+  } finally {
+    fs.rmSync(tmpFile, { force: true });
+  }
 }
 
 function countNewlines(text: string): number {
@@ -540,7 +395,64 @@ function countNewlines(text: string): number {
   return count;
 }
 
-function validateVueTemplateTags(
+/**
+ * Finds the matching closing `</script>` or `</style>` while skipping string literals and comments
+ * so `const tag = "</script>"` inside `<script>` never prematurely terminates block scanning.
+ */
+function findScriptOrStyleCloseIndex(
+  content: string,
+  startIndex: number,
+  tag: 'script' | 'style',
+): { closeStart: number; closeEnd: number } | null {
+  const closeRe = new RegExp(`^</${tag}\\s*>`, 'i');
+  let i = startIndex;
+  const len = content.length;
+
+  while (i < len) {
+    const ch = content[i]!;
+    const next = content[i + 1];
+
+    if (tag === 'script' && ch === '/' && next === '/') {
+      i += 2;
+      while (i < len && content[i] !== '\n') i += 1;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < len && !(content[i] === '*' && content[i + 1] === '/')) i += 1;
+      i += 2;
+      continue;
+    }
+    if (ch === '\'' || ch === '"' || (tag === 'script' && ch === '`')) {
+      const quote = ch;
+      i += 1;
+      while (i < len) {
+        if (content[i] === '\\') {
+          i += 2;
+          continue;
+        }
+        if (content[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+
+    if (ch === '<' && next === '/') {
+      const m = content.slice(i).match(closeRe);
+      if (m) {
+        return { closeStart: i, closeEnd: i + m[0].length };
+      }
+    }
+    i += 1;
+  }
+
+  return null;
+}
+
+function validateFallbackTemplateTags(
   templateContent: string,
   fileLabel: string,
   startLine: number,
@@ -548,23 +460,21 @@ function validateVueTemplateTags(
   const errors: string[] = [];
   const stack: Array<{ tag: string; line: number }> = [];
 
-  // Strip HTML comments and Vue mustache expressions while preserving newlines for line accuracy
   const preserveNewlines = (match: string): string => match.replace(/[^\n]/g, ' ');
   const cleaned = templateContent
     .replace(/<!--[\s\S]*?-->/g, preserveNewlines)
     .replace(/\{\{[\s\S]*?\}\}/g, preserveNewlines);
 
-  const tagRe = /<(\/?)([A-Za-z][A-Za-z0-9:_-]*)((?:"[^"]*"|'[^']*'|[^>"'])*?)(\/?)>/g;
+  const tagRe = /<(\/?)([A-Za-z][A-Za-z0-9:_-]*)(?:\s+(?:"[^"]*"|'[^']*'|[^>"'])*?)?\s*(\/?)>/g;
   let match: RegExpExecArray | null;
 
   while ((match = tagRe.exec(cleaned)) !== null) {
     const isClosing = match[1] === '/';
     const tagName = match[2]!;
-    const lowerTag = tagName.toLowerCase();
-    const isSelfClosing = match[4] === '/';
+    const isSelfClosing = match[3] === '/';
     const line = startLine + countNewlines(cleaned.slice(0, match.index));
 
-    if (isSelfClosing || VOID_HTML_TAGS.has(lowerTag)) {
+    if (isSelfClosing || VOID_HTML_TAGS.has(tagName.toLowerCase())) {
       continue;
     }
 
@@ -593,47 +503,65 @@ function validateVueTemplateTags(
   return errors;
 }
 
-async function validateNodeJsSyntax(
-  source: string,
-  fileLabel: string,
-  timeoutMs: number,
-): Promise<string[]> {
-  const tmpFile = path.join(
-    os.tmpdir(),
-    `dev-council-chk-${process.pid}-${crypto.randomBytes(4).toString('hex')}.mjs`,
-  );
-  try {
-    fs.writeFileSync(tmpFile, source, 'utf8');
-    const res = await runSubprocessAsync(process.execPath, ['--check', tmpFile], {
-      cwd: os.tmpdir(),
-      timeoutMs,
-    });
-    if (res.exitCode !== 0) {
-      const errMsg = (res.stderr || res.stdout || 'JavaScript syntax error').replaceAll(
-        tmpFile,
-        fileLabel,
-      );
-      return [errMsg];
-    }
-    return [];
-  } finally {
-    fs.rmSync(tmpFile, { force: true });
-  }
-}
-
 /**
- * Lightweight Vue SFC syntax validator (0 extra runtime deps):
- * checks top-level `<template>`/`<script>`/`<style>` structure, `<template>` tag balance,
- * plain JS `<script>` via `node --check`, and `<script lang="ts">` via lexical syntax analysis.
+ * Validates a changed `.vue` SFC file:
+ * 1. Uses official `@vue/compiler-sfc` from the project's `node_modules` when installed.
+ * 2. Falls back to quote/comment-aware top-level block extraction + official `typescript` / `node --check`.
  */
 export async function validateVueSfcFile(
   absPath: string,
   relPath: string,
   timeoutMs: number,
+  repoPath: string = path.dirname(absPath),
 ): Promise<string[]> {
   const content = fs.readFileSync(absPath, 'utf8');
   const errors: string[] = [];
-  const blocks: VueSfcBlock[] = [];
+
+  const compilerSfc = tryResolveModuleFromRepo<VueCompilerSfcLike>(repoPath, '@vue/compiler-sfc');
+  if (compilerSfc && typeof compilerSfc.parse === 'function') {
+    const parsed = compilerSfc.parse(content, { filename: relPath });
+    for (const err of parsed.errors) {
+      const line = 'loc' in err && err.loc?.start?.line ? err.loc.start.line : 1;
+      errors.push(`${relPath}:${line}: ${err.message}`);
+    }
+
+    if (parsed.descriptor.template && typeof compilerSfc.compileTemplate === 'function') {
+      const tplRes = compilerSfc.compileTemplate({
+        source: parsed.descriptor.template.content,
+        filename: relPath,
+        id: 'council-fast-gate',
+      });
+      for (const tplErr of tplRes.errors) {
+        const msg = typeof tplErr === 'string' ? tplErr : tplErr.message;
+        errors.push(`${relPath}: ${msg}`);
+      }
+    }
+
+    for (const scriptBlock of [parsed.descriptor.script, parsed.descriptor.scriptSetup]) {
+      if (!scriptBlock) continue;
+      const lang = (scriptBlock.lang ?? 'js').toLowerCase();
+      const lineOffset = Math.max(0, scriptBlock.loc.start.line - 1);
+      if (lang === 'ts' || lang === 'tsx') {
+        errors.push(
+          ...checkTypeScriptSyntax(
+            scriptBlock.content,
+            relPath,
+            repoPath,
+            lineOffset,
+            lang === 'tsx',
+          ),
+        );
+      } else {
+        errors.push(...(await checkPlainJavaScriptSyntax(scriptBlock.content, relPath, timeoutMs)));
+      }
+    }
+
+    return errors;
+  }
+
+  // Fallback when `@vue/compiler-sfc` is not installed in repo `node_modules`
+  const openTagRe = /^<(template|script|style)\b((?:"[^"]*"|'[^']*'|[^>"'])*)>/i;
+  const strayCloseRe = /^<\/(template|script|style)\s*>/i;
 
   let i = 0;
   let line = 1;
@@ -651,30 +579,24 @@ export async function validateVueSfcFile(
       continue;
     }
 
-    const openMatch = content
-      .slice(i)
-      .match(/^<(template|script|style)\b([^>]*)>/i);
-
+    const openMatch = content.slice(i).match(openTagRe);
     if (openMatch) {
       const tag = openMatch[1]!.toLowerCase() as 'template' | 'script' | 'style';
       const attrs = openMatch[2] ?? '';
       const openLine = line;
-      const openTagLen = openMatch[0].length;
-      const contentStart = i + openTagLen;
+      const contentStart = i + openMatch[0].length;
       const contentStartLine = line + countNewlines(openMatch[0]);
 
       if (tag === 'template') {
-        // Track nested <template> tags (e.g. `<template #header>`), skipping HTML comments
         let depth = 1;
-        const nestedTokenRe = /<!--[\s\S]*?-->|<(\/?)template\b[^>]*>/gi;
+        const nestedTokenRe =
+          /<!--[\s\S]*?-->|<(\/?)template\b(?:\s+(?:"[^"]*"|'[^']*'|[^>"'])*?)?\s*(\/?)>/gi;
         nestedTokenRe.lastIndex = contentStart;
         let closeStart = -1;
         let closeEnd = -1;
         let m: RegExpExecArray | null;
         while ((m = nestedTokenRe.exec(content)) !== null) {
-          if (m[0].startsWith('<!--')) {
-            continue;
-          }
+          if (m[0].startsWith('<!--') || m[2] === '/') continue;
           if (m[1] === '/') {
             depth -= 1;
             if (depth === 0) {
@@ -682,7 +604,7 @@ export async function validateVueSfcFile(
               closeEnd = m.index + m[0].length;
               break;
             }
-          } else if (!m[0].endsWith('/>')) {
+          } else {
             depth += 1;
           }
         }
@@ -690,91 +612,73 @@ export async function validateVueSfcFile(
           errors.push(`${relPath}:${openLine}: Unclosed <template> block`);
           return errors;
         }
-        const blockContent = content.slice(contentStart, closeStart);
-        blocks.push({ tag, attrs, content: blockContent, openLine, contentStartLine });
+        const tplBody = content.slice(contentStart, closeStart);
+        errors.push(...validateFallbackTemplateTags(tplBody, relPath, contentStartLine));
         line += countNewlines(content.slice(i, closeEnd));
         i = closeEnd;
         continue;
       }
 
-      // `<script>` or `<style>` closes at the next matching `</script>` or `</style>`
-      const closeRe = new RegExp(`</${tag}\\s*>`, 'i');
-      const rest = content.slice(contentStart);
-      const closeMatch = closeRe.exec(rest);
-      if (!closeMatch) {
+      const closed = findScriptOrStyleCloseIndex(content, contentStart, tag);
+      if (!closed) {
         errors.push(`${relPath}:${openLine}: Unclosed <${tag}> block`);
         return errors;
       }
-      const blockContent = rest.slice(0, closeMatch.index);
-      const blockEnd = contentStart + closeMatch.index + closeMatch[0].length;
-      blocks.push({ tag, attrs, content: blockContent, openLine, contentStartLine });
-      line += countNewlines(content.slice(i, blockEnd));
-      i = blockEnd;
+
+      if (tag === 'script') {
+        const scriptBody = content.slice(contentStart, closed.closeStart);
+        const langMatch = attrs.match(/\blang\s*=\s*["']?([a-z0-9_-]+)["']?/i);
+        const lang = langMatch?.[1]?.toLowerCase() ?? 'js';
+        if (lang === 'ts' || lang === 'tsx') {
+          errors.push(
+            ...checkTypeScriptSyntax(
+              scriptBody,
+              relPath,
+              repoPath,
+              contentStartLine - 1,
+              lang === 'tsx',
+            ),
+          );
+        } else {
+          errors.push(...(await checkPlainJavaScriptSyntax(scriptBody, relPath, timeoutMs)));
+        }
+      }
+
+      line += countNewlines(content.slice(i, closed.closeEnd));
+      i = closed.closeEnd;
       continue;
     }
 
-    const strayClose = content.slice(i).match(/^<\/(template|script|style)\s*>/i);
+    const strayClose = content.slice(i).match(strayCloseRe);
     if (strayClose) {
       errors.push(`${relPath}:${line}: Stray closing tag </${strayClose[1]}>`);
       return errors;
     }
 
-    if (content[i] === '\n') {
-      line += 1;
-    }
+    if (content[i] === '\n') line += 1;
     i += 1;
-  }
-
-  let templateCount = 0;
-  let scriptSetupCount = 0;
-  let normalScriptCount = 0;
-
-  for (const block of blocks) {
-    if (block.tag === 'template') {
-      templateCount += 1;
-      if (templateCount > 1) {
-        errors.push(`${relPath}:${block.openLine}: Duplicate <template> block in Vue SFC`);
-      }
-      errors.push(...validateVueTemplateTags(block.content, relPath, block.contentStartLine));
-    } else if (block.tag === 'script') {
-      const isSetup = /\bsetup\b/i.test(block.attrs);
-      if (isSetup) {
-        scriptSetupCount += 1;
-        if (scriptSetupCount > 1) {
-          errors.push(`${relPath}:${block.openLine}: Duplicate <script setup> block in Vue SFC`);
-        }
-      } else {
-        normalScriptCount += 1;
-        if (normalScriptCount > 1) {
-          errors.push(`${relPath}:${block.openLine}: Duplicate <script> block in Vue SFC`);
-        }
-      }
-
-      const langMatch = block.attrs.match(/\blang\s*=\s*["']?([a-z0-9_-]+)["']?/i);
-      const lang = langMatch?.[1]?.toLowerCase() ?? 'js';
-      if (lang === 'ts' || lang === 'tsx') {
-        errors.push(
-          ...validateJsTsLexicalSyntax(
-            block.content,
-            relPath,
-            block.contentStartLine - 1,
-            lang === 'tsx',
-          ),
-        );
-      } else {
-        errors.push(...(await validateNodeJsSyntax(block.content, relPath, timeoutMs)));
-      }
-    }
   }
 
   return errors;
 }
 
-function quoteShellArg(arg: string): string {
-  if (process.platform === 'win32') {
-    return `"${arg.replace(/"/g, '\\"')}"`;
+function findNearestGoModDir(repoRoot: string, relGoFile: string): string | null {
+  let current = path.dirname(path.join(repoRoot, relGoFile));
+  const resolvedRoot = path.resolve(repoRoot);
+
+  while (true) {
+    if (isRegularFile(path.join(current, 'go.mod'))) {
+      return current;
+    }
+    if (path.resolve(current) === resolvedRoot) {
+      return null;
+    }
+    const parent = path.dirname(current);
+    if (parent === current) {
+      return null;
+    }
+    current = parent;
   }
-  return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
 async function runPythonGate(
@@ -906,23 +810,58 @@ async function runGoGate(
     };
   }
 
-  const pkgDirs = Array.from(
-    new Set(
-      goFiles.map((f) => {
-        const dir = path.posix.dirname(normalizePosixPath(f));
-        return dir === '.' ? '.' : `./${dir}`;
-      }),
-    ),
-  ).sort();
+  // Group changed `.go` files by their nearest enclosing `go.mod` directory (supports nested Go modules)
+  const modulePkgs = new Map<string, Set<string>>();
+  const unmoduledFiles: string[] = [];
 
-  const hasGoMod = fs.existsSync(path.join(repo.path, 'go.mod'));
-  const args = hasGoMod ? ['vet', ...pkgDirs] : ['vet', ...goFiles];
+  for (const relFile of goFiles) {
+    const modDir = findNearestGoModDir(repo.path, relFile);
+    if (!modDir) {
+      unmoduledFiles.push(relFile);
+      continue;
+    }
+    const absFileDir = path.dirname(path.join(repo.path, relFile));
+    const relPkg = normalizePosixPath(path.relative(modDir, absFileDir));
+    const pkgSpec = !relPkg || relPkg === '.' ? '.' : `./${relPkg}`;
+    if (!modulePkgs.has(modDir)) {
+      modulePkgs.set(modDir, new Set<string>());
+    }
+    modulePkgs.get(modDir)!.add(pkgSpec);
+  }
 
-  const res = await runSubprocessAsync('go', args, {
-    cwd: repo.path,
-    timeoutMs,
-  });
-  const passed = res.exitCode === 0 && !res.timedOut;
+  const commandsRun: string[] = [];
+  const stdouts: string[] = [];
+  const stderrs: string[] = [];
+  let allPassed = true;
+  let lastExitCode: number | null = 0;
+  let anyTimedOut = false;
+
+  for (const [modDir, pkgSet] of modulePkgs.entries()) {
+    const pkgArgs = Array.from(pkgSet).sort();
+    const args = ['vet', ...pkgArgs];
+    commandsRun.push(`go ${args.join(' ')}`);
+    const res = await runSubprocessAsync('go', args, { cwd: modDir, timeoutMs });
+    if (res.stdout) stdouts.push(res.stdout);
+    if (res.stderr) stderrs.push(res.stderr);
+    if (res.timedOut) anyTimedOut = true;
+    if (res.exitCode !== 0 || res.timedOut) {
+      allPassed = false;
+      lastExitCode = res.exitCode;
+    }
+  }
+
+  if (unmoduledFiles.length > 0) {
+    const args = ['vet', ...unmoduledFiles];
+    commandsRun.push(`go ${args.join(' ')}`);
+    const res = await runSubprocessAsync('go', args, { cwd: repo.path, timeoutMs });
+    if (res.stdout) stdouts.push(res.stdout);
+    if (res.stderr) stderrs.push(res.stderr);
+    if (res.timedOut) anyTimedOut = true;
+    if (res.exitCode !== 0 || res.timedOut) {
+      allPassed = false;
+      lastExitCode = res.exitCode;
+    }
+  }
 
   return {
     repoId: repo.id,
@@ -930,16 +869,16 @@ async function runGoGate(
     repoPath: repo.path,
     language: 'go',
     tool: 'go vet',
-    command: `go ${args.join(' ')}`,
+    command: commandsRun.join(' && '),
     files: goFiles,
-    status: passed ? 'passed' : 'failed',
-    durationMs: res.durationMs,
-    exitCode: res.exitCode,
-    stdout: res.stdout,
-    stderr: res.stderr,
-    summary: passed
-      ? `go vet passed on ${pkgDirs.length} changed Go package(s)`
-      : res.timedOut
+    status: allPassed ? 'passed' : 'failed',
+    durationMs: Date.now() - startedAt,
+    exitCode: allPassed ? 0 : lastExitCode,
+    stdout: stdouts.join('\n'),
+    stderr: stderrs.join('\n'),
+    summary: allPassed
+      ? `go vet passed on changed Go package(s)`
+      : anyTimedOut
         ? `go vet timed out after ${timeoutMs}ms`
         : `go vet reported issue(s) in changed Go package(s)`,
   };
@@ -955,7 +894,7 @@ async function runVueGate(
 
   for (const relFile of vueFiles) {
     const absPath = path.join(repo.path, relFile);
-    const fileErrors = await validateVueSfcFile(absPath, relFile, timeoutMs);
+    const fileErrors = await validateVueSfcFile(absPath, relFile, timeoutMs, repo.path);
     allErrors.push(...fileErrors);
   }
 
@@ -979,52 +918,17 @@ async function runVueGate(
   };
 }
 
-async function runJsTsGate(
-  repo: WorkspaceRepo,
-  jsFiles: string[],
-  tsFiles: string[],
-  timeoutMs: number,
-): Promise<GateResult> {
-  const startedAt = Date.now();
-  const allFiles = [...jsFiles, ...tsFiles];
-  const allErrors: string[] = [];
+function isSafeShellPathToken(arg: string): boolean {
+  if (/[\r\n\0]/.test(arg)) return false;
+  if (process.platform === 'win32' && /[%&|^<>!]/.test(arg)) return false;
+  return true;
+}
 
-  for (const relFile of jsFiles) {
-    const absPath = path.join(repo.path, relFile);
-    const res = await runSubprocessAsync(process.execPath, ['--check', absPath], {
-      cwd: repo.path,
-      timeoutMs,
-    });
-    if (res.exitCode !== 0 || res.timedOut) {
-      allErrors.push(res.stderr || res.stdout || `${relFile}: JavaScript syntax error`);
-    }
+function quoteShellArg(arg: string): string {
+  if (process.platform === 'win32') {
+    return `"${arg.replace(/"/g, '""')}"`;
   }
-
-  for (const relFile of tsFiles) {
-    const absPath = path.join(repo.path, relFile);
-    const content = fs.readFileSync(absPath, 'utf8');
-    const isTsx = /\.tsx$/i.test(relFile);
-    allErrors.push(...validateJsTsLexicalSyntax(content, relFile, 0, isTsx));
-  }
-
-  const passed = allErrors.length === 0;
-  return {
-    repoId: repo.id,
-    repoName: repo.name,
-    repoPath: repo.path,
-    language: 'js-ts',
-    tool: 'js-ts-syntax',
-    command: `js-ts-syntax ${allFiles.join(' ')}`,
-    files: allFiles,
-    status: passed ? 'passed' : 'failed',
-    durationMs: Date.now() - startedAt,
-    exitCode: passed ? 0 : 1,
-    stdout: '',
-    stderr: allErrors.join('\n'),
-    summary: passed
-      ? `JS/TS syntax check passed on ${allFiles.length} changed file(s)`
-      : `JS/TS syntax check failed (${allErrors.length} error(s))`,
-  };
+  return `'${arg.replace(/'/g, `'\\''`)}'`;
 }
 
 async function runCustomGate(
@@ -1065,6 +969,26 @@ async function runCustomGate(
     };
   }
 
+  const usesShellPlaceholders =
+    gate.command.includes('{files}') || gate.command.includes('{packages}');
+  if (usesShellPlaceholders && !matchingFiles.every(isSafeShellPathToken)) {
+    return {
+      repoId: repo.id,
+      repoName: repo.name,
+      repoPath: repo.path,
+      language: 'custom',
+      tool: gate.name,
+      command: gate.command,
+      files: matchingFiles,
+      status: 'failed',
+      durationMs: 0,
+      exitCode: 1,
+      stdout: '',
+      stderr: 'Refused to interpolate changed file path containing unsafe shell control characters; read DEV_COUNCIL_CHANGED_FILES env var instead.',
+      summary: `Custom gate "${gate.name}" blocked unsafe shell path characters`,
+    };
+  }
+
   const pkgDirs = Array.from(
     new Set(
       matchingFiles.map((f) => {
@@ -1083,6 +1007,9 @@ async function runCustomGate(
     cwd: repo.path,
     timeoutMs,
     shell: true,
+    env: {
+      DEV_COUNCIL_CHANGED_FILES: matchingFiles.join('\n'),
+    },
   });
   const passed = res.exitCode === 0 && !res.timedOut;
 
@@ -1109,7 +1036,7 @@ async function runCustomGate(
 
 /**
  * Executes incremental sub-second/few-second static checks strictly against changed files
- * in each workspace repository so untouched legacy debt never blocks review.
+ * (Python / Go / Vue + optional `.dev-council.yaml` custom gates) so untouched legacy debt never blocks.
  */
 export async function runFastGates(
   workspace: WorkspaceInfo,
@@ -1145,7 +1072,7 @@ export async function runFastGates(
       .filter((relPath) => {
         if (classifyFileExclusion(relPath)) return false;
         if (isGeneratedFilename(relPath)) return false;
-        return fs.existsSync(path.join(repo.path, relPath));
+        return isRegularFile(path.join(repo.path, relPath));
       });
 
     const repoProjectCfg =
@@ -1161,8 +1088,6 @@ export async function runFastGates(
     const pyFiles = changedFiles.filter((f) => /\.py$/i.test(f));
     const goFiles = changedFiles.filter((f) => /\.go$/i.test(f));
     const vueFiles = changedFiles.filter((f) => /\.vue$/i.test(f));
-    const jsFiles = changedFiles.filter((f) => /\.(?:js|mjs|cjs)$/i.test(f));
-    const tsFiles = changedFiles.filter((f) => /\.(?:ts|tsx|mts|cts)$/i.test(f));
 
     if (pyFiles.length > 0 && !disabledBuiltin.has('python')) {
       results.push(await runPythonGate(repo, pyFiles, timeoutMs, pythonTool));
@@ -1174,10 +1099,6 @@ export async function runFastGates(
 
     if (vueFiles.length > 0 && !disabledBuiltin.has('vue')) {
       results.push(await runVueGate(repo, vueFiles, timeoutMs));
-    }
-
-    if ((jsFiles.length > 0 || tsFiles.length > 0) && !disabledBuiltin.has('js-ts')) {
-      results.push(await runJsTsGate(repo, jsFiles, tsFiles, timeoutMs));
     }
 
     const customGates: CustomGateConfig[] = [

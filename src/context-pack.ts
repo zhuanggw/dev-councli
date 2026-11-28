@@ -235,15 +235,23 @@ export function redactInlineSecrets(text: string): { text: string; count: number
 
 /**
  * Detects SaaS high-risk categories (`[DB_MIGRATION]`, `[CONTRACT/PROTO]`, `[AUTH/TENANT]`)
- * from both file paths and changed diff lines.
+ * from both file paths (with strict token/camelCase boundaries) and changed diff lines.
  */
 export function detectRiskTags(relPath: string, diffText: string): RiskTag[] {
   const normalized = normalizePosixPath(relPath);
+  // Split camelCase (`TenantGuard.vue` -> `Tenant_Guard.vue`) so token boundaries match accurately
+  // without false-positives on substrings like `author.py`, `OrganizationLogo.vue`, or `permanent.css`.
+  const tokenizedPath = normalized.replace(/([a-z0-9])([A-Z])/g, '$1_$2');
   const tags = new Set<RiskTag>();
 
   const changedLines = diffText
     .split(/\r?\n/)
-    .filter((line) => (line.startsWith('+') || line.startsWith('-')) && !line.startsWith('+++') && !line.startsWith('---'))
+    .filter(
+      (line) =>
+        (line.startsWith('+') || line.startsWith('-')) &&
+        !line.startsWith('+++') &&
+        !line.startsWith('---'),
+    )
     .join('\n');
 
   // 1. DB_MIGRATION
@@ -252,7 +260,6 @@ export function detectRiskTags(relPath: string, diffText: string): RiskTag[] {
       normalized,
     ) ||
     /\.sql$/i.test(normalized) ||
-    /(^|\/)V\d+__[^/]+\.sql$/i.test(normalized) ||
     /\b(ALTER\s+TABLE|DROP\s+TABLE|CREATE\s+TABLE|ADD\s+COLUMN|DROP\s+COLUMN|CREATE\s+(?:UNIQUE\s+)?INDEX)\b/i.test(
       changedLines,
     ) ||
@@ -263,10 +270,10 @@ export function detectRiskTags(relPath: string, diffText: string): RiskTag[] {
     tags.add('DB_MIGRATION');
   }
 
-  // 2. CONTRACT/PROTO
+  // 2. CONTRACT/PROTO (strictly contract/schema/router paths, never blanket `api/`)
   if (
     isContractFile(normalized) ||
-    /(^|\/)(proto|protos|contracts?|openapi|swagger|schemas?|dto|dtos|routers?|routes|endpoints?|controllers?|handlers?|grpc|api)\//i.test(
+    /(^|\/)(proto|protos|contracts?|openapi|swagger|schemas?|dtos?|routers?|routes|endpoints?|grpc)\//i.test(
       normalized,
     ) ||
     /(^|\/)(api|contract|schema)[-_.]?types?\.(ts|py|go)$/i.test(normalized)
@@ -274,12 +281,12 @@ export function detectRiskTags(relPath: string, diffText: string): RiskTag[] {
     tags.add('CONTRACT/PROTO');
   }
 
-  // 3. AUTH/TENANT
+  // 3. AUTH/TENANT (strictly token-bounded path segments or explicit security identifiers in diff)
   if (
-    /(^|\/)(auth|rbac|acl|perm|permissions?|policy|policies|tenant|tenants|multi[_-]?tenant|org|orgs|workspace|guard|guards|middleware|middlewares|jwt|oauth|session|billing|quota|subscription|entitlement)/i.test(
-      normalized,
+    /(^|\/|[_-])(auth|rbac|acl|permissions?|policies|policy|tenants?|multi[_-]?tenant|guards?|middlewares?|jwt|oauth|sessions?|billing|quotas?|subscriptions?|entitlements?)($|\/|[_.-])/i.test(
+      tokenizedPath,
     ) ||
-    /\b(tenant_id|organization_id|org_id|workspace_id|require_permission|check_permission|has_role|is_admin|x-tenant-id|row_level_security|bearer\s+)\b/i.test(
+    /\b(tenant_id|organization_id|org_id|workspace_id|require_permission|check_permission|has_role|is_admin|x-tenant-id|row_level_security)\b/i.test(
       changedLines,
     )
   ) {
@@ -522,14 +529,14 @@ function parseHunkNewLineRanges(diffText: string, contextLines: number, totalLin
   let match: RegExpExecArray | null;
 
   while ((match = hunkRe.exec(diffText)) !== null) {
-    const startLine = Number.parseInt(match[1] ?? '1', 10);
+    const rawStart = Number.parseInt(match[1] ?? '1', 10);
+    const clampedStart = Math.max(1, Math.min(totalLines, rawStart));
     const span = match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
-    const effectiveEnd = startLine + Math.max(span, 1) - 1;
+    const effectiveEnd = clampedStart + Math.max(span, 1) - 1;
+    const start = Math.max(1, clampedStart - contextLines);
+    const end = Math.max(start, Math.min(totalLines, effectiveEnd + contextLines));
 
-    ranges.push({
-      start: Math.max(1, startLine - contextLines),
-      end: Math.min(totalLines, effectiveEnd + contextLines),
-    });
+    ranges.push({ start, end });
   }
 
   if (ranges.length === 0) {
@@ -624,7 +631,10 @@ function packSingleRepo(
   const packed: PackedDiffFile[] = [];
 
   for (const entry of rawChanged) {
-    const exclusionReason = classifyFileExclusion(entry.path);
+    // Check BOTH current path and oldPath (on `git mv`) so renaming a secret/key file never leaks its deleted lines
+    const exclusionReason =
+      classifyFileExclusion(entry.path) ??
+      (entry.oldPath ? classifyFileExclusion(entry.oldPath) : null);
     if (exclusionReason) {
       excluded.push({
         repoId: repo.id,
@@ -795,7 +805,6 @@ function packSingleRepo(
 
     if (entry.status !== 'deleted' && entry.status !== 'added' && diskFile.kind === 'text') {
       const redactedDisk = redactInlineSecrets(diskFile.content);
-      // Avoid double-counting secret redactions that also appeared in the diff
       totalRedacted = Math.max(totalRedacted, redactedDisk.count);
       inlineContext = buildInlineContext(
         redactedDisk.text,
@@ -898,9 +907,12 @@ function renderMarkdownWithBudget(
     truncated = true;
     const remaining = budgetChars - output.length;
     if (allowPartialSlice && remaining > 120) {
-      const suffix = '\n... [TRUNCATED DUE TO CONTEXT BUDGET] ...\n```\n\n';
-      const cut = Math.max(0, remaining - suffix.length);
-      output += section.slice(0, cut) + suffix;
+      const markerOpen = '\n... [TRUNCATED DUE TO CONTEXT BUDGET] ...\n\n';
+      const markerClosedFence = '\n... [TRUNCATED DUE TO CONTEXT BUDGET] ...\n```\n\n';
+      const cut = Math.max(0, remaining - markerClosedFence.length);
+      const sliced = section.slice(0, cut);
+      const fenceCount = (sliced.match(/^```/gm) ?? []).length;
+      output += sliced + (fenceCount % 2 === 1 ? markerClosedFence : markerOpen);
     }
     return false;
   };

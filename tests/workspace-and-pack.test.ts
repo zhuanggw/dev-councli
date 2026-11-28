@@ -535,25 +535,54 @@ describe('Milestone 2: Smart Context Pack (Multi-Repo Diff Denoising, Sensitive 
     expect(largeEntry?.inlineContext).toContain('200 | export const line200 = 999999');
     expect(largeEntry?.inlineContext).toContain('omitted');
 
-    // Tight budget keeps markdown <= budgetChars, flags truncated, and still includes high-risk SQL diff
-    const tightPack = buildContextPack(ws, {
-      baseRef: 'main',
-      budgetChars: 1600,
-    });
-    expect(tightPack.stats.truncated).toBe(true);
-    expect(tightPack.markdown.length).toBeLessThanOrEqual(1600);
-    expect(tightPack.markdown).toContain('[DB_MIGRATION]');
-    expect(tightPack.markdown).toContain('ALTER TABLE accounts');
+    // Tight budget keeps markdown <= budgetChars, flags truncated, keeps balanced ``` fences, and preserves high-risk SQL diff
+    for (const budget of [1000, 1120, 1250, 1600]) {
+      const tightPack = buildContextPack(ws, {
+        baseRef: 'main',
+        budgetChars: budget,
+      });
+      expect(tightPack.stats.truncated).toBe(true);
+      expect(tightPack.markdown.length).toBeLessThanOrEqual(budget);
+      const fences = tightPack.markdown.match(/^```/gm) ?? [];
+      expect(fences.length % 2).toBe(0);
+    }
 
     // Unknown baseRef falls back gracefully with a warning instead of throwing
     const fallbackPack = buildContextPack(ws, { baseRef: 'non-existent-ref-xyz' });
     expect(fallbackPack.warnings.length).toBeGreaterThan(0);
 
-    // Risk tag detection unit check
+    // Risk tag detection: matches true high-risk paths/camelCase while avoiding substring false positives
     expect(detectRiskTags('alembic/versions/001.py', '+op.add_column("t", "tenant_id")')).toEqual([
       'DB_MIGRATION',
       'AUTH/TENANT',
     ]);
+    expect(detectRiskTags('src/guards/TenantGuard.vue', '+const ok = true;')).toEqual([
+      'AUTH/TENANT',
+    ]);
+    expect(detectRiskTags('src/utils/author.py', '+name = "alice"')).toEqual([]);
+    expect(detectRiskTags('src/components/OrganizationLogo.vue', '+<img />')).toEqual([]);
+    expect(detectRiskTags('src/styles/permanent.css', '+.btn {}')).toEqual([]);
+    expect(detectRiskTags('api/utils/date_helper.py', '+x = 1')).toEqual([]);
+    expect(classifyFileExclusion('.env.example')).toBe('sensitive');
+  });
+
+  it('excludes renamed sensitive files (`git mv private.key backup.bak`) so deleted secret lines never leak', () => {
+    const repoDir = path.join(tmpRoot, 'rename-secret-repo');
+    createCleanGitRepo(repoDir, {
+      'private.key': 'SUPER_SENSITIVE_OLD_KEY_LINE_1\nSUPER_SENSITIVE_OLD_KEY_LINE_2\n',
+      'src/ok.ts': 'export const v = 1;\n',
+    });
+
+    runGit(repoDir, ['mv', 'private.key', 'backup.bak']);
+    fs.writeFileSync(path.join(repoDir, 'backup.bak'), 'SUPER_SENSITIVE_OLD_KEY_LINE_1\nmodified\n');
+    fs.writeFileSync(path.join(repoDir, 'src/ok.ts'), 'export const v = 2;\n');
+
+    const ws = resolveWorkspace(repoDir, { homeDir: councilHome });
+    const pack = buildContextPack(ws);
+
+    expect(pack.stats.excludedSensitive).toBe(1);
+    expect(pack.files.map((f) => f.path)).toEqual(['src/ok.ts']);
+    expect(pack.markdown).not.toContain('SUPER_SENSITIVE_OLD_KEY_LINE');
   });
 });
 

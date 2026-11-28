@@ -244,7 +244,7 @@ export interface ContextPack {
 
 export type GateStatus = 'passed' | 'failed' | 'skipped';
 
-export type GateLanguage = 'python' | 'go' | 'vue' | 'js-ts' | 'custom';
+export type GateLanguage = 'python' | 'go' | 'vue' | 'custom';
 
 export interface GateResult {
   repoId: string;

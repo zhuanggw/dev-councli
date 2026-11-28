@@ -4,8 +4,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import {
+  checkTypeScriptSyntax,
   runFastGates,
-  validateJsTsLexicalSyntax,
   validateVueSfcFile,
 } from '../src/fast-gates.js';
 import { resolveWorkspace } from '../src/workspace.js';
@@ -60,12 +60,10 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
     const pyRepo = path.join(tmpRoot, 'py-service');
     createCleanGitRepo(pyRepo, {
       'pyproject.toml': '[project]\nname = "py-service"\n',
-      // Untouched legacy file with severe syntax & lint errors!
       'app/legacy_broken.py': 'import unused_legacy_pkg\ndef broken_legacy(:\n    return 1\n',
       'app/clean_module.py': 'def add(a: int, b: int) -> int:\n    return a + b\n',
     });
 
-    // Only modify clean_module.py (valid)
     fs.writeFileSync(
       path.join(pyRepo, 'app/clean_module.py'),
       'def add(a: int, b: int) -> int:\n    return a + b + 0\n',
@@ -73,7 +71,6 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
 
     const ws = resolveWorkspace(pyRepo, { homeDir: councilHome });
 
-    // 1. Test `py_compile` explicitly: must PASS despite `legacy_broken.py` and NOT leave `__pycache__`
     const pyCompileReport = await runFastGates(ws, { pythonTool: 'py_compile' });
     const hasPython = hasBinary('python3') || hasBinary('python');
     if (hasPython) {
@@ -84,11 +81,9 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
       expect(fs.existsSync(path.join(pyRepo, 'app', '__pycache__'))).toBe(false);
     }
 
-    // 2. Test `auto` (ruff if installed, else py_compile): must also PASS despite `legacy_broken.py`
     const autoReport = await runFastGates(ws, { pythonTool: 'auto' });
     expect(autoReport.passed).toBe(true);
 
-    // 3. Introduce syntax error into the CHANGED file -> must FAIL
     fs.writeFileSync(
       path.join(pyRepo, 'app/clean_module.py'),
       'def broken_new_func(:\n    return 42\n',
@@ -101,63 +96,60 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
       expect(failReport.results[0]?.stderr).not.toContain('legacy_broken.py');
     }
 
-    // 4. `--skip-gates` bypasses everything cleanly
     const skipped = await runFastGates(ws, { skipGates: true });
     expect(skipped.skipped).toBe(true);
     expect(skipped.passed).toBe(true);
     expect(skipped.results).toHaveLength(0);
   });
 
-  it('Go fast gate runs `go vet` only on changed packages so broken untouched legacy packages never block', async () => {
+  it('Go fast gate supports both root go.mod and nested monorepo go.mod without blocking on untouched legacy packages', async () => {
     if (!hasBinary('go', ['version'])) {
       return;
     }
 
-    const goRepo = path.join(tmpRoot, 'go-billing');
-    createCleanGitRepo(goRepo, {
-      'go.mod': 'module example.com/gobilling\n\ngo 1.23\n',
-      // Untouched legacy package with compile & vet errors
-      'pkg/legacy/broken.go': 'package legacy\nfunc Broken() { undefinedCall( }\n',
-      'pkg/billing/calc.go': 'package billing\n\nimport "fmt"\n\nfunc FormatTotal(v int) string {\n\treturn fmt.Sprintf("%d", v)\n}\n',
+    // Nested Go module inside a monorepo (`services/billing/go.mod`) with sibling file symbol reference
+    const monoRepo = path.join(tmpRoot, 'go-monorepo');
+    createCleanGitRepo(monoRepo, {
+      'services/billing/go.mod': 'module example.com/gobilling\n\ngo 1.23\n',
+      'services/billing/pkg/legacy/broken.go': 'package legacy\nfunc Broken() { undefinedCall( }\n',
+      'services/billing/pkg/calc/currency.go': 'package calc\n\nconst DefaultCurrency = "USD"\n',
+      'services/billing/pkg/calc/total.go':
+        'package calc\n\nimport "fmt"\n\nfunc FormatTotal(v int) string {\n\treturn fmt.Sprintf("%s %d", DefaultCurrency, v)\n}\n',
     });
 
-    // Modify ONLY `pkg/billing/calc.go` with valid Go code
+    // Touch ONLY `total.go` (which references `DefaultCurrency` in untouched `currency.go`!)
     fs.writeFileSync(
-      path.join(goRepo, 'pkg/billing/calc.go'),
-      'package billing\n\nimport "fmt"\n\nfunc FormatTotal(v int) string {\n\treturn fmt.Sprintf("USD %d", v)\n}\n',
+      path.join(monoRepo, 'services/billing/pkg/calc/total.go'),
+      'package calc\n\nimport "fmt"\n\nfunc FormatTotal(v int) string {\n\treturn fmt.Sprintf("%s: %d", DefaultCurrency, v)\n}\n',
     );
 
-    const ws = resolveWorkspace(goRepo, { homeDir: councilHome });
+    const ws = resolveWorkspace(monoRepo, { homeDir: councilHome });
     const passReport = await runFastGates(ws, { timeoutSec: 40 });
     expect(passReport.passed).toBe(true);
     expect(passReport.results).toHaveLength(1);
     expect(passReport.results[0]?.tool).toBe('go vet');
-    expect(passReport.results[0]?.command).toBe('go vet ./pkg/billing');
+    expect(passReport.results[0]?.command).toBe('go vet ./pkg/calc');
 
-    // Introduce a real `go vet` printf format mismatch in `pkg/billing/calc.go` -> must FAIL
+    // Introduce real `go vet` printf mismatch in `total.go` -> must FAIL
     fs.writeFileSync(
-      path.join(goRepo, 'pkg/billing/calc.go'),
-      'package billing\n\nimport "fmt"\n\nfunc FormatTotal(v string) string {\n\treturn fmt.Sprintf("%d", v)\n}\n',
+      path.join(monoRepo, 'services/billing/pkg/calc/total.go'),
+      'package calc\n\nimport "fmt"\n\nfunc FormatTotal(v string) string {\n\treturn fmt.Sprintf("%d", v)\n}\n',
     );
     const failReport = await runFastGates(ws, { timeoutSec: 40 });
     expect(failReport.passed).toBe(false);
     expect(failReport.results[0]?.status).toBe('failed');
-    expect(failReport.results[0]?.stderr).toContain('calc.go');
+    expect(failReport.results[0]?.stderr).toContain('total.go');
   });
 
-  it('Vue & JS/TS fast gates check only changed files, tolerate valid TS syntax (generics/regex/division), and catch real syntax errors', async () => {
+  it('Vue fast gate handles tricky valid TS/SFC constructs (`val! / 2 // don\'t`, `"</script>"` string) with zero false positives and catches real errors', async () => {
     const vueRepo = path.join(tmpRoot, 'vue-console');
     createCleanGitRepo(vueRepo, {
       'package.json': JSON.stringify({ name: 'vue-console', dependencies: { vue: '^3.5.0' } }),
-      // Untouched legacy broken Vue & TS files
       'src/legacy/OldBroken.vue': '<template><div><span>unclosed</template>\n',
-      'src/legacy/old_broken.ts': 'export function broken( { return "unterminated;\n',
       'src/views/TenantCard.vue': '<template><div>v1</div></template>\n',
-      'src/utils/math.ts': 'export const ratio = (a: number, b: number) => a / b;\n',
-      'src/utils/helper.mjs': 'export const ok = true;\n',
     });
 
-    // Modify ONLY TenantCard.vue, math.ts, helper.mjs with valid complex syntax
+    // Include BOTH previously-reproduced edge cases (`obj.val! / 2; // don't fail` and `"</script>"` inside string literal)
     fs.writeFileSync(
       path.join(vueRepo, 'src/views/TenantCard.vue'),
       [
@@ -165,39 +157,27 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
         '  <!-- <template> commented-out snippet must not confuse parser -->',
         '  <div class="card" :data-x="a > b ? 1 : 2">',
         '    <input type="text" />',
-        '    <template v-if="ready">',
+        '    <template v-if="count > 0">',
         '      <span>{{ tenantName }}</span>',
         '    </template>',
         '  </div>',
         '</template>',
         '<script setup lang="ts">',
-        'const props = defineProps<{ tenantName: string; ready: boolean }>();',
-        'const pattern = /^tenant-[a-z0-9]+$/i;',
-        'const msg = `Tenant ${props.tenantName.trim()} (${10 / 2 / 5})`;',
-        'void pattern;',
-        'void msg;',
+        'import { NonExistentExternalType } from "./missing-file-should-not-fail-syntax-gate";',
+        'const props = defineProps<{ tenantName: string; count?: number }>();',
+        'const obj: { val?: number } = { val: 10 };',
+        "const half = obj.val! / 2; // don't fail on postfix ! + division + apostrophe",
+        'const literalCloseTag = "</script>";',
+        'void props; void half; void literalCloseTag;',
         '</script>',
       ].join('\n'),
-    );
-    fs.writeFileSync(
-      path.join(vueRepo, 'src/utils/math.ts'),
-      [
-        'export function compute<T extends number>(a: T, b: T): number {',
-        '  const re = /foo\\/bar/gi;',
-        '  const text = `nested ${re.test("foo/bar") ? (a / b / 2) : 0}`;',
-        '  return text.length;',
-        '}',
-      ].join('\n'),
-    );
-    fs.writeFileSync(
-      path.join(vueRepo, 'src/utils/helper.mjs'),
-      'export const sum = (a, b) => a + b;\n',
     );
 
     const ws = resolveWorkspace(vueRepo, { homeDir: councilHome });
     const passReport = await runFastGates(ws);
     expect(passReport.passed).toBe(true);
-    expect(passReport.results.map((r) => r.language).sort()).toEqual(['js-ts', 'vue']);
+    expect(passReport.results).toHaveLength(1);
+    expect(passReport.results[0]?.language).toBe('vue');
 
     // 1. Break Vue `<template>` tag nesting -> fails Vue gate
     fs.writeFileSync(
@@ -206,34 +186,54 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
     );
     const badTemplateReport = await runFastGates(ws);
     expect(badTemplateReport.passed).toBe(false);
-    expect(badTemplateReport.results.find((r) => r.language === 'vue')?.stderr).toContain(
-      'Mismatched closing tag',
-    );
+    expect(badTemplateReport.results[0]?.stderr).toContain('Mismatched closing tag');
 
-    // 2. Break plain JS `<script>` inside Vue SFC (verified via `node --check`) -> fails Vue gate
-    const badJsVuePath = path.join(vueRepo, 'src/views/TenantCard.vue');
+    // 2. Break TypeScript syntax inside `<script setup lang="ts">` -> caught via official TypeScript AST parser
+    const badTsVuePath = path.join(vueRepo, 'src/views/TenantCard.vue');
     fs.writeFileSync(
-      badJsVuePath,
+      badTsVuePath,
+      '<template><div>ok</div></template>\n<script setup lang="ts">\nfunction broken( {\n  return 1;\n}\n</script>\n',
+    );
+    const tsScriptErrors = await validateVueSfcFile(
+      badTsVuePath,
+      'src/views/TenantCard.vue',
+      5000,
+      vueRepo,
+    );
+    expect(tsScriptErrors.length).toBeGreaterThan(0);
+
+    // 3. Break plain JS `<script>` inside Vue SFC (verified via `node --check`) -> fails Vue gate
+    fs.writeFileSync(
+      badTsVuePath,
       '<template><div>ok</div></template>\n<script>\nexport default { data( { return {}; } }\n</script>\n',
     );
-    const jsScriptErrors = await validateVueSfcFile(badJsVuePath, 'src/views/TenantCard.vue', 5000);
+    const jsScriptErrors = await validateVueSfcFile(
+      badTsVuePath,
+      'src/views/TenantCard.vue',
+      5000,
+      vueRepo,
+    );
     expect(jsScriptErrors.length).toBeGreaterThan(0);
 
-    // 3. Direct lexical checker assertions on TS syntax errors
-    expect(validateJsTsLexicalSyntax('const s = "unterminated;\n', 'a.ts').length).toBe(1);
-    expect(validateJsTsLexicalSyntax('function f() { return (1 + 2]; }\n', 'b.ts').length).toBe(1);
-    expect(validateJsTsLexicalSyntax('const x = { a: 1;\n', 'c.ts').length).toBe(1);
+    // 4. Direct checkTypeScriptSyntax assertions
+    expect(
+      checkTypeScriptSyntax("const y = obj.val! / 2; // don't fail\n", 'ok.ts', vueRepo),
+    ).toEqual([]);
+    expect(
+      checkTypeScriptSyntax('function f( { return 1; }\n', 'bad.ts', vueRepo).length,
+    ).toBeGreaterThan(0);
   });
 
-  it('supports optional project-level custom gates via .dev-council.yaml with {files} interpolation and extension filters', async () => {
+  it('supports optional project-level custom gates via .dev-council.yaml with {files} and DEV_COUNCIL_CHANGED_FILES env var', async () => {
     const repoDir = path.join(tmpRoot, 'custom-gate-repo');
     createCleanGitRepo(repoDir, {
       'package.json': JSON.stringify({ name: 'custom-gate-repo' }),
       'scripts/check_token.cjs': [
         'const fs = require("node:fs");',
-        'const files = process.argv.slice(2);',
-        'if (files.length === 0) process.exit(2);',
-        'for (const f of files) {',
+        'const envFiles = (process.env.DEV_COUNCIL_CHANGED_FILES || "").split("\\n").filter(Boolean);',
+        'const argFiles = process.argv.slice(2);',
+        'if (argFiles.length === 0 || envFiles.length === 0) process.exit(2);',
+        'for (const f of argFiles) {',
         '  if (fs.readFileSync(f, "utf8").includes("FORBIDDEN_TOKEN")) process.exit(1);',
         '}',
       ].join('\n'),
@@ -251,18 +251,14 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
       'src/app.js': 'export const ok = 1;\n',
     });
 
-    // Clean JS change: `check-changed-js` passes, `only-for-py` skips cleanly!
     fs.writeFileSync(path.join(repoDir, 'src/app.js'), 'export const ok = 2;\n');
     const ws = resolveWorkspace(repoDir, { homeDir: councilHome });
 
     const passReport = await runFastGates(ws);
     expect(passReport.passed).toBe(true);
-    const jsCustom = passReport.results.find((r) => r.tool === 'check-changed-js');
-    const pyCustom = passReport.results.find((r) => r.tool === 'only-for-py');
-    expect(jsCustom?.status).toBe('passed');
-    expect(pyCustom?.status).toBe('skipped');
+    expect(passReport.results.find((r) => r.tool === 'check-changed-js')?.status).toBe('passed');
+    expect(passReport.results.find((r) => r.tool === 'only-for-py')?.status).toBe('skipped');
 
-    // Inject forbidden token -> custom gate fails!
     fs.writeFileSync(path.join(repoDir, 'src/app.js'), 'export const bad = "FORBIDDEN_TOKEN";\n');
     const failReport = await runFastGates(ws);
     expect(failReport.passed).toBe(false);
@@ -291,7 +287,6 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
       'worker/job.go': 'package worker\nfunc Run() int { return 1 }\n',
     });
 
-    // Touch one clean file in each of the 3 repos
     fs.writeFileSync(path.join(vueRepo, 'src/App.vue'), '<template><main>v2</main></template>\n');
     fs.writeFileSync(path.join(pyRepo, 'service.py'), 'def ok() -> int:\n    return 2\n');
     fs.writeFileSync(path.join(goRepo, 'worker/job.go'), 'package worker\nfunc Run() int { return 2 }\n');
