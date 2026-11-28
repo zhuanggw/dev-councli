@@ -2,6 +2,7 @@
 import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
+import { assertNotRecursiveChild } from './adapters/index.js';
 import { registerInitCommand } from './commands/init.js';
 import { registerLinkCommands } from './commands/link.js';
 import { registerModelCommands } from './commands/model.js';
@@ -27,6 +28,7 @@ export function createProgram(): Command {
 }
 
 export async function runCli(argv: string[] = process.argv): Promise<void> {
+  assertNotRecursiveChild(process.env);
   installGlobalSignalHandlers();
   const program = createProgram();
   await program.parseAsync(argv);

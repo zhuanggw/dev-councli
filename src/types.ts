@@ -300,3 +300,194 @@ export interface FastGatesReport {
   results: GateResult[];
   summary: string;
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 3: Subscription CLI / API Adapters & Concurrent Scheduler
+// ---------------------------------------------------------------------------
+
+export interface AdapterTokenUsage {
+  inputTokens?: number;
+  outputTokens?: number;
+  thinkingTokens?: number;
+  cacheReadTokens?: number;
+  totalTokens?: number;
+}
+
+export interface CliPromptPayload {
+  /** Full raw prompt text written into `promptFilePath`. */
+  rawPrompt: string;
+  /** Temporary UTF-8 file path holding `rawPrompt`. */
+  promptFilePath: string;
+  /** Short pointer prompt referencing `promptFilePath` (avoids OS `ARG_MAX` limits). */
+  pointerPrompt: string;
+}
+
+export interface CliInvocationPlan {
+  adapter: Exclude<AdapterKind, 'api'>;
+  command: string;
+  args: string[];
+  /** Optional text piped to child stdin (immediately closed with EOF). When omitted, stdin is ignored. */
+  stdinText?: string;
+  /** Optional adapter-specific environment variables merged into child process env. */
+  env?: Record<string, string>;
+}
+
+export interface AdapterParsedOutput {
+  content: string;
+  usage?: AdapterTokenUsage;
+  metadata?: Record<string, unknown>;
+}
+
+export interface CliAdapterContext {
+  cwd: string;
+}
+
+export interface CliAdapter {
+  readonly kind: Exclude<AdapterKind, 'api'>;
+  buildInvocation(
+    modelDef: ModelDefinition,
+    payload: CliPromptPayload,
+    context: CliAdapterContext,
+  ): CliInvocationPlan;
+  parseOutput(stdout: string, stderr: string, exitCode: number): AdapterParsedOutput;
+}
+
+export type DirtyWriteKind =
+  | 'created'
+  | 'modified'
+  | 'deleted'
+  | 'status-changed'
+  | 'head-changed';
+
+export interface DirtyWriteMutation {
+  repoPath: string;
+  repoName: string;
+  path: string;
+  kind: DirtyWriteKind;
+  detail?: string;
+}
+
+export interface DirtyWriteAudit {
+  detected: boolean;
+  mutations: DirtyWriteMutation[];
+  warning?: string;
+}
+
+export interface RetryAttemptInfo {
+  modelId: string;
+  adapter: AdapterKind;
+  attempt: number;
+  maxRetries: number;
+  delayMs: number;
+  reason: string;
+}
+
+export interface AdapterInvokeOptions {
+  /** Model ID from `config.models` (e.g. `agy-neon`, `agy-opus`). */
+  modelId: string;
+  /** Full prompt text (written to a temporary file for CLI adapters to avoid `ARG_MAX`). */
+  prompt: string;
+  /** Working directory for subprocess / read-only workspace tools (default: `process.cwd()`). */
+  cwd?: string;
+  /** Optional resolved workspace (enables multi-repo dirty-write audit & multi-repo API tool roots). */
+  workspace?: WorkspaceInfo;
+  /** Optional loaded council config (defaults to `loadConfig()`). */
+  config?: CouncilConfig;
+  /** Optional override for model definition without mutating `config.yaml`. */
+  modelDefinitionOverride?: ModelDefinition;
+  /** Override per-attempt timeout in seconds. */
+  timeoutSec?: number;
+  /** Override max retries on `429` / capacity / overload errors. */
+  maxRetries?: number;
+  /** Override exponential backoff base delay in milliseconds. */
+  retryBaseDelayMs?: number;
+  /** Maximum read-only tool rounds for the `api` micro-agent adapter (default: 6). */
+  maxToolTurns?: number;
+  /** Extra environment variables passed to CLI subprocesses or API key lookup. */
+  env?: NodeJS.ProcessEnv;
+  /** Optional cancellation signal (`SIGINT` / caller abort). */
+  signal?: AbortSignal;
+  /** Treat detected read-only dirty writes as a hard error instead of warning (default: false). */
+  failOnDirtyWrite?: boolean;
+  /** Optional callback fired before sleeping on a `429/capacity` retry. */
+  onRetry?: (info: RetryAttemptInfo) => void;
+  /** Optional diagnostic callback fired when the temporary prompt file is created. */
+  onTempFileCreated?: (promptFilePath: string) => void;
+}
+
+export interface AdapterInvokeResult {
+  modelId: string;
+  adapter: AdapterKind;
+  model: string;
+  output: string;
+  durationMs: number;
+  attempts: number;
+  dirtyWrite: DirtyWriteAudit;
+  warnings: string[];
+  usage?: AdapterTokenUsage;
+  metadata?: Record<string, unknown>;
+}
+
+export interface FailedModelRun {
+  modelId: string;
+  adapter: AdapterKind;
+  model: string;
+  error: string;
+  attempts: number;
+  durationMs: number;
+  retryable: boolean;
+  retryFlag: string;
+  retryHint: string;
+}
+
+export type ParallelModelOutcome =
+  | {
+      modelId: string;
+      ok: true;
+      result: AdapterInvokeResult;
+    }
+  | {
+      modelId: string;
+      ok: false;
+      failure: FailedModelRun;
+    };
+
+export interface ParallelInvokeOptions {
+  /** Candidate model IDs to run concurrently (e.g. `config.roles.code_reviewers`). */
+  modelIds: string[];
+  /** Optional `--only <model>` filter for single-model retry runs. */
+  onlyModel?: string;
+  /** Prompt text (or per-model prompt builder). */
+  prompt: string | ((modelId: string) => string);
+  /** Working directory (default: `process.cwd()`). */
+  cwd?: string;
+  /** Optional resolved workspace for multi-repo dirty-write auditing and API tool roots. */
+  workspace?: WorkspaceInfo;
+  /** Optional loaded council config. */
+  config?: CouncilConfig;
+  /** Max concurrent model executions (default: 4). */
+  concurrency?: number;
+  /** Command prefix used when rendering `--only <model>` retry hints (e.g. `council review-code my-task`). */
+  retryCommandPrefix?: string;
+  timeoutSec?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
+  maxToolTurns?: number;
+  env?: NodeJS.ProcessEnv;
+  signal?: AbortSignal;
+  failOnDirtyWrite?: boolean;
+  onRetry?: (info: RetryAttemptInfo) => void;
+}
+
+export interface ParallelInvokeReport {
+  outcomes: ParallelModelOutcome[];
+  succeeded: AdapterInvokeResult[];
+  failed: FailedModelRun[];
+  allSucceeded: boolean;
+  partialFailure: boolean;
+  dirtyWrite: DirtyWriteAudit;
+  warnings: string[];
+  retryHints: string[];
+  durationMs: number;
+}
+
