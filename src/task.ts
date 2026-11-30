@@ -216,6 +216,50 @@ export function getCodeReviewRunsDir(workspaceRoot: string, rawTaskName: string)
 }
 
 /**
+ * Loads the effective design specification for downstream Stage 6 (`review-code`) and Stage 8 (`checklist`):
+ * When `04-design-delta.md` exists, pins it above the base design artifact (`04-design-final.md` / `03-design-v2.md` / `01-design-v1.md`)
+ * so overridden `[架构联动]` assumptions take highest precedence during code review and checklist generation.
+ */
+export function loadEffectiveDesignSpec(
+  workspaceRoot: string,
+  rawTaskName: string,
+): string | null {
+  const deltaContent = readTaskArtifact(workspaceRoot, rawTaskName, TASK_ARTIFACTS.designDelta);
+  let baseContent: string | null = null;
+  let baseFilename: string | null = null;
+
+  for (const artifact of [
+    TASK_ARTIFACTS.designFinal,
+    TASK_ARTIFACTS.designV2,
+    TASK_ARTIFACTS.designV1,
+  ]) {
+    const candidate = readTaskArtifact(workspaceRoot, rawTaskName, artifact);
+    if (candidate && candidate.trim().length > 0) {
+      baseContent = candidate.trim();
+      baseFilename = artifact;
+      break;
+    }
+  }
+
+  const trimmedDelta = deltaContent?.trim() ?? '';
+  if (trimmedDelta && baseContent) {
+    return [
+      `> **增量复核最新修订（\`${TASK_ARTIFACTS.designDelta}\`，若与下方基线冲突以此为准）**:`,
+      '',
+      trimmedDelta,
+      '',
+      '---',
+      '',
+      `> **基线设计文档（\`${baseFilename}\`）**:`,
+      '',
+      baseContent,
+    ].join('\n');
+  }
+
+  return trimmedDelta || baseContent || null;
+}
+
+/**
  * Writes Stage 0 clarification decisions to `.dev-flow/<task>/decisions.md`
  * and updates `task.json` metadata.
  */

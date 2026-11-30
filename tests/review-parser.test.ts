@@ -2,9 +2,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { extractChecklistMarkdownFromAiOutput } from '../src/commands/checklist.js';
 import { getUserPromptsDir } from '../src/paths.js';
 import {
+  buildDesignReviewPrompt,
   loadTemplate,
+  renderChecklistSkeleton,
   renderTemplate,
   resolveBuiltinTemplatesDir,
   TEMPLATE_NAMES,
@@ -499,5 +502,218 @@ describe('Milestone 4: Consensus Upgrade Deduplication, [P0 跨仓契约冲突] 
     const mergedParallel = mergeDesignReviews([peerLocal, peerArch], 'judge');
     expect(mergedParallel.assumptions).toHaveLength(1);
     expect(mergedParallel.assumptions[0]!.impact).toBe('architectural');
+  });
+
+  it('guards against adversarial parser & deduplication edge cases (curl JSON hijacking, fence pairing, descriptive severities, nearby distinct bugs, and P0 closure counts)', () => {
+    // 1. Checklist AI output with inline `curl -d '{"content": "demo", "markdown": "fake"}'` must NEVER be hijacked
+    const rawChecklistMd = [
+      '# Stage 8 验证清单',
+      '',
+      '```bash',
+      'curl -X POST http://localhost:8000/api/v1/notes -d \'{"content": "demo", "markdown": "# fake"}\'',
+      '```',
+      '',
+      '```sql',
+      'SELECT id FROM notes WHERE tenant_id = \'t_1\';',
+      '```',
+    ].join('\n');
+    expect(extractChecklistMarkdownFromAiOutput(rawChecklistMd)).toBe(rawChecklistMd);
+
+    // Outer ```markdown wrapper with nested ```bash / ```sql blocks unwraps cleanly
+    const wrappedChecklist = `\`\`\`markdown\n${rawChecklistMd}\n\`\`\``;
+    expect(extractChecklistMarkdownFromAiOutput(wrappedChecklist)).toBe(rawChecklistMd);
+
+    // Separate ```markdown snippet at top + ```sql at bottom must NOT strip fences across blocks
+    const twoSeparateBlocks = [
+      '```markdown',
+      'Sample note',
+      '```',
+      'Middle explanation',
+      '```sql',
+      'SELECT 1;',
+      '```',
+    ].join('\n');
+    expect(extractChecklistMarkdownFromAiOutput(twoSeparateBlocks)).toBe(twoSeparateBlocks);
+
+    // Untagged multi-block response must NOT strip first and last fences
+    const untaggedMultiBlock = '```\ncurl http://localhost\n```\nMiddle\n```\nSELECT 1;\n```';
+    expect(extractChecklistMarkdownFromAiOutput(untaggedMultiBlock)).toBe(untaggedMultiBlock);
+
+    // 2. Quoted SaaS business JSON payload (`{"summary": "...", "comments": []}`) in fence must NOT swallow unfenced final review JSON
+    const mixedOutput = [
+      'Checked the user payload example:',
+      '```python',
+      'x = {"not": "json"}',
+      '```',
+      '```json',
+      '{"summary": "Customer order #42", "comments": ["urgent"]}',
+      '```',
+      'Final review result:',
+      '{"verdict": "request-changes", "summary": "Real review result", "findings": [{"severity": "P0 (Blocker)", "category": "security", "title": "SQL\\ninjection", "description": "Raw interpolation"}]}',
+    ].join('\n');
+    const parsedMixed = parseCodeReviewOutput(mixedOutput, 'agy-neon');
+    expect(parsedMixed.parseFallback).toBe(false);
+    expect(parsedMixed.summary).toBe('Real review result');
+    expect(parsedMixed.findings).toHaveLength(1);
+    // "P0 (Blocker)" normalized to P0 (not downgraded to P2!) and multiline title collapsed to single line
+    expect(parsedMixed.findings[0]!.severity).toBe('P0');
+    expect(parsedMixed.findings[0]!.title).toBe('SQL injection');
+
+    // `cross_repo_contract: true` without explicit severity defaults to P0
+    const implicitCrossRepo = parseCodeReviewOutput(
+      JSON.stringify({
+        verdict: 'request-changes',
+        findings: [
+          {
+            cross_repo_contract: true,
+            title: 'Proto field mismatch',
+            description: 'Python sends org_id while Go expects tenant_id',
+          },
+        ],
+      }),
+      'agy-opus',
+    );
+    expect(implicitCrossRepo.findings[0]!.severity).toBe('P0');
+    expect(implicitCrossRepo.findings[0]!.isCrossRepoContract).toBe(true);
+
+    // 3. Nearby unrelated bugs (same category, <= 5 lines apart, zero lexical overlap) & bare `index.ts` across different repos must NOT merge!
+    const m1 = parseCodeReviewOutput(
+      JSON.stringify({
+        verdict: 'request-changes',
+        findings: [
+          {
+            severity: 'P1',
+            category: 'security',
+            title: 'Raw SQL string concatenation',
+            repo: 'py-api',
+            file: 'app/views.py',
+            line: 20,
+            description: 'f-string builds SQL query directly.',
+          },
+          {
+            severity: 'P2',
+            category: 'logic-bug',
+            title: 'Missing null guard on user profile',
+            repo: 'web-console',
+            file: 'index.ts',
+            line: 10,
+            description: 'Throws TypeError on empty profile.',
+          },
+        ],
+      }),
+      'agy-neon',
+    );
+    const m2 = parseCodeReviewOutput(
+      JSON.stringify({
+        verdict: 'request-changes',
+        findings: [
+          {
+            severity: 'P1',
+            category: 'security',
+            title: 'Unescaped HTML bio rendering',
+            repo: 'py-api',
+            file: 'app/views.py',
+            line: 23,
+            description: 'Markup rendered without escaping.',
+          },
+          {
+            severity: 'P2',
+            category: 'logic-bug',
+            title: 'Missing null guard on user profile',
+            repo: 'admin-console',
+            file: 'src/views/billing/index.ts',
+            line: 10,
+            description: 'Throws TypeError on empty profile.',
+          },
+        ],
+      }),
+      'agy-opus',
+    );
+    const mergedDistinct = mergeCodeReviews([m1, m2]);
+    expect(mergedDistinct.findings).toHaveLength(4);
+    expect(mergedDistinct.stats.consensusUpgraded).toBe(0);
+
+    // 4. Checklist closure summary reports 0 `[P0 跨仓契约冲突]` when none exist (never matching summary header text)
+    const zeroCrossRepoMd = renderCodeReviewMarkdown(mergedDistinct, {
+      taskId: 'check-counts',
+      taskTitle: 'Check Counts',
+    });
+    const checklistRes = renderChecklistSkeleton({
+      manifest: {
+        id: 'check-counts',
+        title: 'Check Counts',
+        stage: 'code-review',
+        workspaceMode: 'single',
+        workspaceRoot: '/tmp/demo',
+        repos: [],
+        fatalContradiction: false,
+        assumptions: [],
+        artifacts: {},
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      workspace: {
+        mode: 'single',
+        rootDir: '/tmp/demo',
+        devFlowDir: '/tmp/demo/.dev-flow',
+        repos: [],
+      },
+      contextPack: {
+        workspaceMode: 'single',
+        workspaceRoot: '/tmp/demo',
+        generatedAt: new Date().toISOString(),
+        warnings: [],
+        files: [],
+        excluded: [],
+        stats: {
+          totalReposScanned: 1,
+          includedFiles: 0,
+          highRiskFiles: 0,
+          generatedSummaries: 0,
+          excludedFiles: 0,
+          excludedSensitive: 0,
+          excludedLockfiles: 0,
+          excludedBuildCache: 0,
+          redactedSecrets: 0,
+          totalChars: 0,
+          budgetChars: 120000,
+          truncated: false,
+        },
+        markdown: '',
+      },
+      codeReviewMarkdown: zeroCrossRepoMd,
+    });
+    expect(checklistRes.markdown).toContain('检测到 `[P0 跨仓契约冲突]` 0 项，总 `P0` 0 项，`P1` 2 项');
+
+    // 5. Inline secrets inside design/decisions markdown are scrubbed before reaching external models
+    const builtPrompt = buildDesignReviewPrompt({
+      role: 'critic',
+      manifest: {
+        id: 'sec-test',
+        title: 'Secret Test',
+        stage: 'design-v1',
+        workspaceMode: 'single',
+        workspaceRoot: '/tmp/demo',
+        repos: [],
+        fatalContradiction: false,
+        assumptions: [],
+        artifacts: {},
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      workspace: {
+        mode: 'single',
+        rootDir: '/tmp/demo',
+        devFlowDir: '/tmp/demo/.dev-flow',
+        repos: [],
+      },
+      designMarkdown: ' accidental token sk-live-1234567890abcdefghijklmnopqrstuv ',
+      designSourceFilename: '01-design-v1.md',
+      decisionsMarkdown: ' github token ghp_1234567890abcdefghijklmnopqrstuv ',
+    });
+    expect(builtPrompt.prompt).not.toContain('sk-live-1234567890abcdefghijklmnopqrstuv');
+    expect(builtPrompt.prompt).not.toContain('ghp_1234567890abcdefghijklmnopqrstuv');
+    expect(builtPrompt.prompt).toContain('[REDACTED_SECRET_KEY]');
+    expect(builtPrompt.prompt).toContain('[REDACTED_GITHUB_TOKEN]');
   });
 });

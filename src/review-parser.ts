@@ -18,35 +18,43 @@ import type {
   TaskAssumption,
 } from './types.js';
 
-const MAX_BALANCED_SCAN_STARTS = 500;
+const MAX_BALANCED_SCAN_STARTS = 2500;
 const MAX_BALANCED_SCAN_STEPS = 2_500_000;
 
-const DESIGN_SCHEMA_KEYS = new Set([
+const DESIGN_CORE_KEYS = new Set([
   'verdict',
-  'summary',
   'fatal_contradiction',
   'fatalContradiction',
-  'fatal_reason',
-  'fatalReason',
   'assumptions',
   'findings',
   'issues',
-  'implementation_notes',
-  'implementationNotes',
   'final_design_markdown',
   'finalDesignMarkdown',
   'revised_sections_markdown',
   'revisedSectionsMarkdown',
 ]);
 
-const CODE_REVIEW_SCHEMA_KEYS = new Set([
-  'verdict',
+const DESIGN_SCHEMA_KEYS = new Set([
+  ...DESIGN_CORE_KEYS,
   'summary',
+  'fatal_reason',
+  'fatalReason',
+  'implementation_notes',
+  'implementationNotes',
+]);
+
+const CODE_REVIEW_CORE_KEYS = new Set([
+  'verdict',
   'findings',
   'issues',
-  'comments',
   'review_comments',
   'blocking_issues',
+]);
+
+const CODE_REVIEW_SCHEMA_KEYS = new Set([
+  ...CODE_REVIEW_CORE_KEYS,
+  'summary',
+  'comments',
 ]);
 
 const SEVERITY_RANK: Record<ReviewSeverity, number> = {
@@ -66,6 +74,14 @@ function tryParsePlainObject(text: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+function hasAnyKey(obj: Record<string, unknown>, keySet?: ReadonlySet<string>): boolean {
+  if (!keySet || keySet.size === 0) return true;
+  for (const key of Object.keys(obj)) {
+    if (keySet.has(key)) return true;
+  }
+  return false;
 }
 
 function scoreObjectBySchema(
@@ -91,7 +107,7 @@ interface CandidateObject {
   order: number;
 }
 
-function pickBestCandidate(candidates: CandidateObject[]): Record<string, unknown> | null {
+function pickBestCandidate(candidates: CandidateObject[]): CandidateObject | null {
   if (candidates.length === 0) {
     return null;
   }
@@ -101,31 +117,34 @@ function pickBestCandidate(candidates: CandidateObject[]): Record<string, unknow
     // Prefer the LAST matching JSON object (models often quote an example before emitting final JSON)
     return b.order - a.order;
   });
-  return candidates[0]!.data;
+  return candidates[0]!;
 }
 
 interface FenceLine {
   lineStart: number;
   contentStart: number;
-  backtickLen: number;
+  fenceChar: '`' | '~';
+  fenceLen: number;
   info: string;
 }
 
 /**
- * Layer 2: Extracts valid JSON plain objects from Markdown fenced code blocks (` ```json ` or ` ``` `).
- * Uses line-anchored fence matching and tries candidate closing fences from nearest to farthest
- * so nested code fences inside JSON string fields do not break extraction.
+ * Layer 2: Extracts valid JSON plain objects from Markdown fenced code blocks (` ```json `, `~~~json`, or untagged).
+ * Pairs EVERY opening fence with its CommonMark closing fence (`info === ''`, same fence char, `len >= openLen`)
+ * so closing fences of `diff`/`python`/`go` blocks never leak as fake untagged opening fences.
  */
 function extractFromCodeFences(
   text: string,
   preferredKeys?: ReadonlySet<string>,
   requirePreferredKey = false,
-): Record<string, unknown> | null {
+  requiredAnyKey?: ReadonlySet<string>,
+): CandidateObject | null {
   const fenceLines: FenceLine[] = [];
-  const lineRe = /^[ \t]*(`{3,})([^\r\n]*)$/gm;
+  const lineRe = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/gm;
   let match: RegExpExecArray | null;
 
   while ((match = lineRe.exec(text)) !== null) {
+    const marker = match[1]!;
     const lineEnd = match.index + match[0].length;
     let contentStart = lineEnd;
     if (text[contentStart] === '\r') contentStart += 1;
@@ -133,7 +152,8 @@ function extractFromCodeFences(
     fenceLines.push({
       lineStart: match.index,
       contentStart,
-      backtickLen: match[1]!.length,
+      fenceChar: marker[0] as '`' | '~',
+      fenceLen: marker.length,
       info: match[2]!.trim().toLowerCase(),
     });
   }
@@ -141,42 +161,53 @@ function extractFromCodeFences(
   const candidates: CandidateObject[] = [];
   let order = 0;
 
-  for (let i = 0; i < fenceLines.length; i += 1) {
+  let i = 0;
+  while (i < fenceLines.length) {
     const open = fenceLines[i]!;
-    const isJsonTag = open.info === 'json' || open.info === 'jsonc' || open.info.startsWith('json ');
-    const isUntagged = open.info === '';
-    if (!isJsonTag && !isUntagged) {
-      continue;
-    }
+    let closeIdx = -1;
 
     for (let j = i + 1; j < fenceLines.length; j += 1) {
       const close = fenceLines[j]!;
-      // Closing fence must have no info string and at least as many backticks as the opening fence
-      if (close.info !== '' || close.backtickLen < open.backtickLen) {
-        continue;
-      }
-
-      const inner = text.slice(open.contentStart, close.lineStart).trim();
-      if (!inner.startsWith('{')) {
-        continue;
-      }
-
-      const parsed = tryParsePlainObject(inner);
-      if (parsed) {
-        const score = scoreObjectBySchema(parsed, preferredKeys);
-        if (!requirePreferredKey || score > 0) {
-          candidates.push({
-            data: parsed,
-            score,
-            tagBonus: isJsonTag ? 2 : 1,
-            order: order++,
-          });
-        }
-        // Advance past the matched closing fence
-        i = j;
+      if (
+        close.fenceChar === open.fenceChar &&
+        close.fenceLen >= open.fenceLen &&
+        close.info === ''
+      ) {
+        closeIdx = j;
         break;
       }
     }
+
+    if (closeIdx === -1) {
+      i += 1;
+      continue;
+    }
+
+    const close = fenceLines[closeIdx]!;
+    const isJsonTag =
+      open.info === 'json' || open.info === 'jsonc' || open.info.startsWith('json ');
+    const isUntagged = open.info === '';
+
+    if (isJsonTag || isUntagged) {
+      const inner = text.slice(open.contentStart, close.lineStart).trim();
+      if (inner.startsWith('{')) {
+        const parsed = tryParsePlainObject(inner);
+        if (parsed && hasAnyKey(parsed, requiredAnyKey)) {
+          const score = scoreObjectBySchema(parsed, preferredKeys);
+          if (!requirePreferredKey || score > 0) {
+            candidates.push({
+              data: parsed,
+              score,
+              tagBonus: isJsonTag ? 2 : 1,
+              order: order++,
+            });
+          }
+        }
+      }
+    }
+
+    // Always advance past the consumed closing fence (even for non-JSON code blocks!)
+    i = closeIdx + 1;
   }
 
   return pickBestCandidate(candidates);
@@ -185,16 +216,15 @@ function extractFromCodeFences(
 /**
  * Layer 3: Lexer-aware balanced `{ ... }` scanner.
  * Evaluates candidate `{` start offsets independently while tracking JSON double-quoted strings
- * and `\\` / `\"` escape sequences inside each candidate, making it resilient to:
- * - unmatched quotes `"` in preceding prose
- * - braces `{}` or fenced backticks inside JSON string values
- * - non-JSON `{ ... }` code snippets preceding the real JSON payload
+ * and `\\` / `\"` escape sequences inside each candidate, breaking immediately on raw `\n`/`\r`
+ * inside strings (illegal per RFC 8259) so unmatched prose quotes never degrade scan performance.
  */
 function extractFromBalancedBraces(
   text: string,
   preferredKeys?: ReadonlySet<string>,
   requirePreferredKey = false,
-): Record<string, unknown> | null {
+  requiredAnyKey?: ReadonlySet<string>,
+): CandidateObject | null {
   const candidates: CandidateObject[] = [];
   let order = 0;
   let startsTried = 0;
@@ -222,6 +252,10 @@ function extractFromBalancedBraces(
 
       const ch = text[i]!;
       if (inString) {
+        if (ch === '\n' || ch === '\r') {
+          // Raw unescaped newlines inside JSON string literals are strictly invalid per RFC 8259
+          break;
+        }
         if (escaped) {
           escaped = false;
         } else if (ch === '\\') {
@@ -251,7 +285,7 @@ function extractFromBalancedBraces(
     if (matchedEnd !== -1) {
       const slice = text.slice(openIdx, matchedEnd + 1);
       const parsed = tryParsePlainObject(slice);
-      if (parsed) {
+      if (parsed && hasAnyKey(parsed, requiredAnyKey)) {
         const score = scoreObjectBySchema(parsed, preferredKeys);
         if (!requirePreferredKey || score > 0) {
           candidates.push({
@@ -276,12 +310,13 @@ function extractFromBalancedBraces(
 export interface ExtractJsonOptions {
   preferredKeys?: ReadonlySet<string>;
   requirePreferredKey?: boolean;
+  requiredAnyKey?: ReadonlySet<string>;
 }
 
 /**
  * 3-layer fault-tolerant JSON object extractor with graceful fallback:
  * 1. Direct `JSON.parse` on trimmed output
- * 2. Markdown code-fence extraction (` ```json ` / ` ``` `)
+ * 2. Markdown code-fence extraction (` ```json ` / `~~~json` / ` ``` `)
  * 3. Lexer-aware balanced `{ ... }` scanning (string & escape aware)
  * 4. Graceful `fallback` returning `ok: false` while preserving `rawText` verbatim
  */
@@ -293,6 +328,7 @@ export function extractJsonFromOutput(
   const stripped = rawText.replace(/^\uFEFF/, '').trim();
   const preferredKeys = options?.preferredKeys;
   const requirePreferredKey = Boolean(options?.requirePreferredKey);
+  const requiredAnyKey = options?.requiredAnyKey;
 
   if (!stripped) {
     return {
@@ -306,7 +342,7 @@ export function extractJsonFromOutput(
 
   // Layer 1: Direct JSON.parse
   const directParsed = tryParsePlainObject(stripped);
-  if (directParsed) {
+  if (directParsed && hasAnyKey(directParsed, requiredAnyKey)) {
     const score = scoreObjectBySchema(directParsed, preferredKeys);
     if (!requirePreferredKey || score > 0) {
       return {
@@ -319,23 +355,50 @@ export function extractJsonFromOutput(
   }
 
   // Layer 2: Markdown fenced code blocks
-  const fenceParsed = extractFromCodeFences(stripped, preferredKeys, requirePreferredKey);
-  if (fenceParsed) {
+  const fenceCandidate = extractFromCodeFences(
+    stripped,
+    preferredKeys,
+    requirePreferredKey,
+    requiredAnyKey,
+  );
+  if (fenceCandidate) {
+    // Guard against a weak 1-key fenced example swallowing a full unfenced review JSON at the end
+    if (preferredKeys && fenceCandidate.score < 2) {
+      const balancedCandidate = extractFromBalancedBraces(
+        stripped,
+        preferredKeys,
+        requirePreferredKey,
+        requiredAnyKey,
+      );
+      if (balancedCandidate && balancedCandidate.score > fenceCandidate.score + 1) {
+        return {
+          ok: true,
+          strategy: 'balanced-scan',
+          data: balancedCandidate.data,
+          rawText,
+        };
+      }
+    }
     return {
       ok: true,
       strategy: 'code-fence',
-      data: fenceParsed,
+      data: fenceCandidate.data,
       rawText,
     };
   }
 
   // Layer 3: Lexer-aware balanced brace scan
-  const balancedParsed = extractFromBalancedBraces(stripped, preferredKeys, requirePreferredKey);
-  if (balancedParsed) {
+  const balancedCandidate = extractFromBalancedBraces(
+    stripped,
+    preferredKeys,
+    requirePreferredKey,
+    requiredAnyKey,
+  );
+  if (balancedCandidate) {
     return {
       ok: true,
       strategy: 'balanced-scan',
-      data: balancedParsed,
+      data: balancedCandidate.data,
       rawText,
     };
   }
@@ -374,21 +437,13 @@ function readBooleanStrict(value: unknown): boolean {
 function normalizeSeverity(raw: unknown): ReviewSeverity {
   if (typeof raw !== 'string') return 'P2';
   const norm = raw.trim().toUpperCase();
-  if (norm === 'P0' || norm === 'CRITICAL' || norm === 'BLOCKER' || norm === 'SEV0' || norm === 'S0') {
+  if (/^\[?P0\b/.test(norm) || /\b(CRITICAL|BLOCKER|SEV0|S0)\b/.test(norm)) {
     return 'P0';
   }
-  if (norm === 'P1' || norm === 'HIGH' || norm === 'MAJOR' || norm === 'SEV1' || norm === 'S1') {
+  if (/^\[?P1\b/.test(norm) || /\b(HIGH|MAJOR|SEV1|S1)\b/.test(norm)) {
     return 'P1';
   }
-  if (
-    norm === 'P2' ||
-    norm === 'P3' ||
-    norm === 'MEDIUM' ||
-    norm === 'LOW' ||
-    norm === 'MINOR' ||
-    norm === 'NIT' ||
-    norm === 'INFO'
-  ) {
+  if (/^\[?P[23]\b/.test(norm) || /\b(MEDIUM|LOW|MINOR|NIT|INFO)\b/.test(norm)) {
     return 'P2';
   }
   return 'P2';
@@ -501,13 +556,20 @@ function normalizeAssumptionImpact(raw: unknown): AssumptionImpact {
   return 'local';
 }
 
-function normalizeDesignVerdict(raw: unknown, fatalContradiction: boolean): DesignVerdict {
+function normalizeDesignVerdict(
+  raw: unknown,
+  fatalContradiction: boolean,
+  findings: ReviewFinding[],
+): DesignVerdict {
   if (fatalContradiction) return 'halt';
-  if (typeof raw !== 'string') return 'unknown';
+  const hasP0 = findings.some((f) => f.severity === 'P0');
+  if (typeof raw !== 'string') {
+    return hasP0 ? 'revise' : 'unknown';
+  }
   const lower = raw.trim().toLowerCase();
   if (lower === 'halt' || lower === 'stop' || lower === 'block' || lower === 'fatal') return 'halt';
   if (lower === 'approve' || lower === 'approved' || lower === 'pass' || lower === 'lgtm') {
-    return 'approve';
+    return hasP0 ? 'revise' : 'approve';
   }
   if (
     lower === 'revise' ||
@@ -518,7 +580,7 @@ function normalizeDesignVerdict(raw: unknown, fatalContradiction: boolean): Desi
   ) {
     return 'revise';
   }
-  return 'unknown';
+  return hasP0 ? 'revise' : 'unknown';
 }
 
 function normalizeCodeVerdict(raw: unknown, findings: ReviewFinding[]): CodeReviewVerdict {
@@ -557,7 +619,8 @@ function normalizeFindingsArray(rawList: unknown, modelId: string): ReviewFindin
     const item = rawList[idx];
     if (!isPlainObject(item)) continue;
 
-    const title = readNonEmptyString(item.title, item.summary, item.message, item.issue);
+    const rawTitle = readNonEmptyString(item.title, item.summary, item.message, item.issue);
+    const title = rawTitle.replace(/\s+/g, ' ').trim();
     const description = readNonEmptyString(
       item.description,
       item.detail,
@@ -567,13 +630,21 @@ function normalizeFindingsArray(rawList: unknown, modelId: string): ReviewFindin
     );
     if (!title && !description) continue;
 
-    const severity = normalizeSeverity(item.severity ?? item.level ?? item.priority);
+    const explicitFlagCrossRepo =
+      readBooleanStrict(item.cross_repo_contract) || readBooleanStrict(item.crossRepoContract);
     const category = normalizeCategory(item.category ?? item.type ?? item.tag);
     const explicitCrossRepo =
-      readBooleanStrict(item.cross_repo_contract) ||
-      readBooleanStrict(item.crossRepoContract) ||
+      explicitFlagCrossRepo ||
       category === 'cross-repo-contract' ||
       /跨仓契约|cross[-\s]?repo\s+contract/i.test(title);
+
+    const rawSeverity = item.severity ?? item.level ?? item.priority;
+    const hasExplicitSeverity = typeof rawSeverity === 'string' && rawSeverity.trim().length > 0;
+    const severity: ReviewSeverity = hasExplicitSeverity
+      ? normalizeSeverity(rawSeverity)
+      : explicitFlagCrossRepo || /^\[?P0\b/i.test(title)
+        ? 'P0'
+        : 'P2';
 
     const repo = readNonEmptyString(item.repo, item.repository, item.service) || undefined;
     const rawFile = readNonEmptyString(item.file, item.path, item.filePath, item.file_path);
@@ -583,14 +654,16 @@ function normalizeFindingsArray(rawList: unknown, modelId: string): ReviewFindin
       readNonEmptyString(item.suggestion, item.fix, item.recommendation, item.remediation) ||
       undefined;
 
+    const cleanHeadingTitle = (title || description.slice(0, 80)).replace(/\s+/g, ' ').trim();
+
     findings.push({
       id: readNonEmptyString(item.id) || `F-${String(idx + 1).padStart(2, '0')}`,
       severity,
       originalSeverity: severity,
       category: explicitCrossRepo ? 'cross-repo-contract' : category,
       isCrossRepoContract: explicitCrossRepo,
-      title: title || description.slice(0, 80),
-      description: description || title,
+      title: cleanHeadingTitle,
+      description: description || cleanHeadingTitle,
       ...(suggestion ? { suggestion } : {}),
       ...(repo ? { repo } : {}),
       ...(file ? { file } : {}),
@@ -732,6 +805,20 @@ function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
   return union === 0 ? 0 : intersection / union;
 }
 
+const GENERIC_REPO_LABELS = new Set([
+  'frontend',
+  'backend',
+  'go-service',
+  'repo',
+  'multi-repo',
+]);
+
+function extractExplicitRepoName(repo?: string): string {
+  if (!repo) return '';
+  const lower = normalizePosixPath(repo).toLowerCase().trim();
+  return GENERIC_REPO_LABELS.has(lower) ? '' : lower;
+}
+
 function normalizeComparableFile(repo?: string, file?: string): string {
   if (!file) return '';
   let norm = normalizePosixPath(file).toLowerCase();
@@ -745,6 +832,12 @@ function normalizeComparableFile(repo?: string, file?: string): string {
 }
 
 function filesMatch(a: ReviewFinding, b: ReviewFinding): boolean {
+  const repoA = extractExplicitRepoName(a.repo);
+  const repoB = extractExplicitRepoName(b.repo);
+  if (repoA && repoB && repoA !== repoB) {
+    return false;
+  }
+
   const fileA = normalizeComparableFile(a.repo, a.file);
   const fileB = normalizeComparableFile(b.repo, b.file);
   if (!fileA || !fileB) return false;
@@ -754,8 +847,16 @@ function filesMatch(a: ReviewFinding, b: ReviewFinding): boolean {
   const fullA = a.file ? normalizePosixPath(a.file).toLowerCase() : '';
   const fullB = b.file ? normalizePosixPath(b.file).toLowerCase() : '';
   if (fullA === fullB) return true;
-  if (fullA.endsWith(`/${fileB}`) || fullB.endsWith(`/${fileA}`)) {
-    return true;
+
+  if (fullA.endsWith(`/${fileB}`)) {
+    const prefixA = fullA.slice(0, fullA.length - fileB.length - 1);
+    if (repoB && prefixA === repoB) return true;
+    if (!repoB && fileB.includes('/') && !prefixA.includes('/')) return true;
+  }
+  if (fullB.endsWith(`/${fileA}`)) {
+    const prefixB = fullB.slice(0, fullB.length - fileA.length - 1);
+    if (repoA && prefixB === repoA) return true;
+    if (!repoA && fileA.includes('/') && !prefixB.includes('/')) return true;
   }
   return false;
 }
@@ -787,7 +888,7 @@ function areFindingsEquivalent(a: ReviewFinding, b: ReviewFinding): boolean {
       if (exactOrSubstringTitle || titleSim >= 0.3 || fullSim >= 0.25) {
         return true;
       }
-      if (sameCategory && lineDiff <= 5) {
+      if (sameCategory && lineDiff <= 5 && (titleSim >= 0.15 || fullSim >= 0.15)) {
         return true;
       }
     }
@@ -1021,6 +1122,7 @@ export function parseDesignReviewOutput(
   const extracted = extractJsonFromOutput(rawOutput, {
     preferredKeys: DESIGN_SCHEMA_KEYS,
     requirePreferredKey: true,
+    requiredAnyKey: DESIGN_CORE_KEYS,
   });
 
   if (!extracted.ok || !extracted.data) {
@@ -1064,7 +1166,7 @@ export function parseDesignReviewOutput(
     ? fatalReasonRaw || summary || findings[0]?.description || '检测到不可调和的致命业务矛盾，需要用户决策后继续。'
     : undefined;
 
-  const verdict = normalizeDesignVerdict(data.verdict, fatalContradiction);
+  const verdict = normalizeDesignVerdict(data.verdict, fatalContradiction, findings);
 
   const rawNotes = data.implementation_notes ?? data.implementationNotes;
   const implementationNotes = Array.isArray(rawNotes)
@@ -1335,8 +1437,9 @@ export function renderDesignReviewMarkdown(
   }
 
   if (merged.fatalContradiction) {
+    const safeFatalReason = (merged.fatalReason ?? '未提供具体原因').replace(/\r?\n/g, '\n> ');
     lines.push('> ⛔ **DESIGN HALT — 检测到致命业务矛盾（`fatal_contradiction: true`）**');
-    lines.push(`> **熔断原因**: ${merged.fatalReason ?? '未提供具体原因'}`);
+    lines.push(`> **熔断原因**: ${safeFatalReason}`);
     lines.push('> **流程状态**: 已提前熔断，默认阻断直接进入 `judge` 终审以节省 Opus 额度。');
     lines.push(
       `> **恢复方式**: 请先与用户确认并更新 \`decisions.md\` / \`01-design-v1.md\`，然后重新执行 \`council review-design ${context.taskId} --role critic\` 解除熔断。`,
@@ -1437,6 +1540,7 @@ export function parseCodeReviewOutput(
   const extracted = extractJsonFromOutput(rawOutput, {
     preferredKeys: CODE_REVIEW_SCHEMA_KEYS,
     requirePreferredKey: true,
+    requiredAnyKey: CODE_REVIEW_CORE_KEYS,
   });
 
   if (!extracted.ok || !extracted.data) {

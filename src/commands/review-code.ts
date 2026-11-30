@@ -16,8 +16,8 @@ import {
 import {
   ensureTask,
   getCodeReviewRunsDir,
+  loadEffectiveDesignSpec,
   readDecisions,
-  readTaskArtifact,
   updateTask,
   writeTaskArtifact,
 } from '../task.js';
@@ -94,12 +94,24 @@ function writeCachedCodeReviewRun(
   return fullPath;
 }
 
-function removeCachedCodeReviewRun(runsDir: string, modelId: string): void {
+function pruneCodeReviewRunsDir(runsDir: string, keepModelIds: ReadonlySet<string>): void {
+  if (!fs.existsSync(runsDir)) {
+    return;
+  }
+  const keepFilenames = new Set<string>();
+  for (const modelId of keepModelIds) {
+    try {
+      keepFilenames.add(sanitizeCacheModelFilename(modelId));
+    } catch {
+      // Ignore invalid IDs
+    }
+  }
   try {
-    const filename = sanitizeCacheModelFilename(modelId);
-    const fullPath = path.join(runsDir, filename);
-    if (fs.existsSync(fullPath)) {
-      fs.rmSync(fullPath, { force: true });
+    for (const entry of fs.readdirSync(runsDir, { withFileTypes: true })) {
+      if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+      if (!keepFilenames.has(entry.name)) {
+        fs.rmSync(path.join(runsDir, entry.name), { force: true });
+      }
     }
   } catch {
     // Ignore cleanup errors for cache entries
@@ -140,20 +152,6 @@ function loadCachedCodeReviewRuns(runsDir: string): CachedCodeReviewRun[] {
   return runs;
 }
 
-function loadReferenceDesignDoc(workspaceRoot: string, taskId: string): string | null {
-  for (const artifact of [
-    TASK_ARTIFACTS.designFinal,
-    TASK_ARTIFACTS.designV2,
-    TASK_ARTIFACTS.designV1,
-  ]) {
-    const content = readTaskArtifact(workspaceRoot, taskId, artifact);
-    if (content && content.trim().length > 0) {
-      return content;
-    }
-  }
-  return null;
-}
-
 export function registerReviewCodeCommand(program: Command): void {
   program
     .command('review-code')
@@ -187,6 +185,13 @@ export function registerReviewCodeCommand(program: Command): void {
       const workspace = resolveWorkspace(process.cwd(), { ensureExclude: true });
       const config = loadConfig();
       const manifest = ensureTask(workspace, taskName);
+      const runsDir = getCodeReviewRunsDir(workspace.rootDir, manifest.id);
+
+      const wasDesignHalted =
+        manifest.stage === 'design-halt' || Boolean(manifest.fatalContradiction);
+      const haltWarning = wasDesignHalted
+        ? `[DESIGN_HALT_ACTIVE] Task "${manifest.id}" still has an unresolved Stage 2 fatal_contradiction (${manifest.fatalReason ?? 'see 02-design-critic.md'}). Resolve design contradiction before final sign-off.`
+        : null;
 
       // Step 1: Incremental Fast Gates (blocks review by default when failing)
       const gatesReport = await runFastGates(workspace, {
@@ -232,6 +237,9 @@ export function registerReviewCodeCommand(program: Command): void {
       });
 
       if (contextPack.files.length === 0) {
+        if (!opts.only) {
+          pruneCodeReviewRunsDir(runsDir, new Set());
+        }
         const emptyMarkdown = [
           '# Stage 6 多仓代码双审共识报告（Code Review）',
           '',
@@ -239,6 +247,7 @@ export function registerReviewCodeCommand(program: Command): void {
           `- **Verdict**: \`approve\``,
           `- **Fast Gates**: ${gatesReport.summary}`,
           `- **Generated At**: ${new Date().toISOString()}`,
+          ...(haltWarning ? ['', `> ⚠️ ${haltWarning}`] : []),
           '',
           '_当前工作区相对于基准无待审代码变更，未调用审查模型。_',
           '',
@@ -250,7 +259,7 @@ export function registerReviewCodeCommand(program: Command): void {
           emptyMarkdown,
         );
         updateTask(workspace.rootDir, manifest.id, {
-          stage: 'code-review',
+          stage: wasDesignHalted ? manifest.stage : 'code-review',
           artifacts: { codeReview: TASK_ARTIFACTS.codeReview },
         });
         if (opts.json) {
@@ -263,12 +272,16 @@ export function registerReviewCodeCommand(program: Command): void {
                 gates: gatesReport,
                 contextStats: contextPack.stats,
                 findings: [],
+                warnings: haltWarning ? [haltWarning] : [],
               },
               null,
               2,
             )}\n`,
           );
         } else {
+          if (haltWarning) {
+            process.stdout.write(`Warning: ${haltWarning}\n`);
+          }
           process.stdout.write(
             `No reviewable code changes detected for task "${manifest.id}". Wrote summary to ${outputPath}\n`,
           );
@@ -277,7 +290,7 @@ export function registerReviewCodeCommand(program: Command): void {
       }
 
       const contextFingerprint = computeContextFingerprint(contextPack, opts.base);
-      const designMarkdown = loadReferenceDesignDoc(workspace.rootDir, manifest.id);
+      const designMarkdown = loadEffectiveDesignSpec(workspace.rootDir, manifest.id);
       const decisionsMarkdown = readDecisions(workspace.rootDir, manifest.id);
 
       const configuredReviewers = opts.reviewers
@@ -290,6 +303,7 @@ export function registerReviewCodeCommand(program: Command): void {
             ),
           )
         : config.roles.code_reviewers;
+      const activeReviewerSet = new Set(configuredReviewers);
 
       const retryPrefixParts = ['council', 'review-code', manifest.id];
       if (opts.reviewers) {
@@ -330,50 +344,52 @@ export function registerReviewCodeCommand(program: Command): void {
         );
       }
 
-      const runsDir = getCodeReviewRunsDir(workspace.rootDir, manifest.id);
       const freshParsedByModel = new Map<string, ParsedCodeReview>();
 
       for (const res of parallelReport.succeeded) {
         const parsed = parseCodeReviewOutput(res.output, res.modelId);
         freshParsedByModel.set(res.modelId, parsed);
-        writeCachedCodeReviewRun(runsDir, {
-          version: 1,
-          taskId: manifest.id,
-          modelId: res.modelId,
-          adapter: res.adapter,
-          model: res.model,
-          ...(opts.base ? { baseRef: opts.base } : {}),
-          contextFingerprint,
-          createdAt: new Date().toISOString(),
-          durationMs: res.durationMs,
-          attempts: res.attempts,
-          dirtyWriteDetected: res.dirtyWrite.detected,
-          warnings: res.warnings,
-          parsed,
-        });
-      }
-
-      // On full (non---only) runs, drop stale cache entries for models that failed in this run
-      if (!opts.only) {
-        for (const failedRun of parallelReport.failed) {
-          removeCachedCodeReviewRun(runsDir, failedRun.modelId);
+        // Avoid polluting team cache when running an ad-hoc out-of-band model with --no-merge-cache
+        if (opts.mergeCache !== false || activeReviewerSet.has(res.modelId)) {
+          writeCachedCodeReviewRun(runsDir, {
+            version: 1,
+            taskId: manifest.id,
+            modelId: res.modelId,
+            adapter: res.adapter,
+            model: res.model,
+            ...(opts.base ? { baseRef: opts.base } : {}),
+            contextFingerprint,
+            createdAt: new Date().toISOString(),
+            durationMs: res.durationMs,
+            attempts: res.attempts,
+            dirtyWriteDetected: res.dirtyWrite.detected,
+            warnings: res.warnings,
+            parsed,
+          });
         }
       }
 
-      const cacheWarnings: string[] = [];
+      // On full (non---only) runs, prune failed models and any leftover cache files from old role configs
+      if (!opts.only) {
+        pruneCodeReviewRunsDir(
+          runsDir,
+          new Set(parallelReport.succeeded.map((s) => s.modelId)),
+        );
+      }
+
+      const cacheWarnings: string[] = haltWarning ? [haltWarning] : [];
       const mergedFromCacheModels: string[] = [];
       const reviewsByModel = new Map<string, ParsedCodeReview>(freshParsedByModel);
 
-      // On `--only <model>` retry runs, automatically merge healthy cached peers for the same diff unless `--no-merge-cache`
+      // On `--only <model>` retry runs, automatically merge healthy cached peers in `configuredReviewers` for the same diff unless `--no-merge-cache`
       const shouldMergeCache = Boolean(opts.only) && opts.mergeCache !== false;
-      const explicitReviewerSet = opts.reviewers ? new Set(configuredReviewers) : null;
       if (shouldMergeCache) {
         const cachedRuns = loadCachedCodeReviewRuns(runsDir);
         for (const cached of cachedRuns) {
           if (reviewsByModel.has(cached.modelId)) {
             continue;
           }
-          if (explicitReviewerSet && !explicitReviewerSet.has(cached.modelId)) {
+          if (!activeReviewerSet.has(cached.modelId)) {
             continue;
           }
           const sameBase = (cached.baseRef ?? '') === (opts.base ?? '');
@@ -389,7 +405,7 @@ export function registerReviewCodeCommand(program: Command): void {
         }
       }
 
-      // Deterministic reviewer ordering: configured reviewers first, then any extra cached/only models
+      // Deterministic reviewer ordering: configured reviewers first, then any explicit `--only` model
       const orderedReviews: ParsedCodeReview[] = [];
       const addedModels = new Set<string>();
       for (const id of configuredReviewers) {
@@ -431,7 +447,7 @@ export function registerReviewCodeCommand(program: Command): void {
       );
 
       updateTask(workspace.rootDir, manifest.id, {
-        stage: 'code-review',
+        stage: wasDesignHalted ? manifest.stage : 'code-review',
         artifacts: {
           codeReview: TASK_ARTIFACTS.codeReview,
         },

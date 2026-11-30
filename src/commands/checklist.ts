@@ -4,7 +4,13 @@ import { loadConfig } from '../config.js';
 import { buildContextPack } from '../context-pack.js';
 import { buildChecklistAiPrompt, renderChecklistSkeleton } from '../prompts.js';
 import { extractJsonFromOutput } from '../review-parser.js';
-import { ensureTask, readTaskArtifact, updateTask, writeTaskArtifact } from '../task.js';
+import {
+  ensureTask,
+  loadEffectiveDesignSpec,
+  readTaskArtifact,
+  updateTask,
+  writeTaskArtifact,
+} from '../task.js';
 import { TASK_ARTIFACTS } from '../types.js';
 import { resolveWorkspace } from '../workspace.js';
 
@@ -16,6 +22,8 @@ export interface ChecklistCliOptions {
   timeout?: string;
   json?: boolean;
 }
+
+const CHECKLIST_JSON_KEYS = new Set(['checklist_markdown', 'checklistMarkdown']);
 
 function parseOptionalPositiveInt(raw: string | undefined, flagName: string): number | undefined {
   if (raw === undefined) return undefined;
@@ -35,26 +43,55 @@ function parseOptionalPositiveNumber(raw: string | undefined, flagName: string):
   return parsed;
 }
 
-function extractChecklistMarkdownFromAiOutput(rawOutput: string): string | null {
-  const trimmed = rawOutput.trim();
-  if (!trimmed) return null;
+function hasBalancedFences(markdown: string): boolean {
+  const fenceRe = /^[ \t]*(`{3,}|~{3,})([^\r\n]*)$/gm;
+  let activeFence: { char: string; len: number; info: string } | null = null;
+  let match: RegExpExecArray | null;
 
-  const extracted = extractJsonFromOutput(trimmed);
-  if (extracted.ok && extracted.data) {
-    const candidate =
-      extracted.data.checklist_markdown ??
-      extracted.data.checklistMarkdown ??
-      extracted.data.markdown ??
-      extracted.data.content;
-    if (typeof candidate === 'string' && candidate.trim().length > 0) {
-      return candidate.trim();
+  while ((match = fenceRe.exec(markdown)) !== null) {
+    const marker = match[1]!;
+    const info = match[2]!.trim();
+    if (!activeFence) {
+      activeFence = { char: marker[0]!, len: marker.length, info };
+    } else if (marker[0] === activeFence.char && marker.length >= activeFence.len && info === '') {
+      activeFence = null;
+    } else if (activeFence.info === '' && info !== '') {
+      return false;
     }
   }
 
-  // Strip outer ```markdown ... ``` fence if the model wrapped the entire document
-  const fenceMatch = trimmed.match(/^```(?:markdown|md)?\r?\n([\s\S]*?)\r?\n```$/i);
-  if (fenceMatch?.[1]?.trim()) {
-    return fenceMatch[1].trim();
+  return activeFence === null;
+}
+
+export function extractChecklistMarkdownFromAiOutput(rawOutput: string): string | null {
+  const trimmed = rawOutput.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) return null;
+
+  // Only attempt JSON unwrapping when the response itself is a JSON object or ```json block,
+  // and require explicit `checklist_markdown` / `checklistMarkdown` keys so inline `curl -d '{...}'`
+  // payloads inside a Markdown checklist can NEVER hijack extraction.
+  const looksLikeJsonEnvelope =
+    trimmed.startsWith('{') || /^[ \t]*(?:`{3,}|~{3,})json\b/i.test(trimmed);
+  if (looksLikeJsonEnvelope) {
+    const extracted = extractJsonFromOutput(trimmed, {
+      preferredKeys: CHECKLIST_JSON_KEYS,
+      requirePreferredKey: true,
+      requiredAnyKey: CHECKLIST_JSON_KEYS,
+    });
+    if (extracted.ok && extracted.data) {
+      const candidate = extracted.data.checklist_markdown ?? extracted.data.checklistMarkdown;
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        return candidate.trim();
+      }
+    }
+  }
+
+  // Strip outer ```markdown / ```md fence ONLY when explicitly tagged and inner fences remain balanced
+  const outerFenceMatch = trimmed.match(
+    /^(`{3,}|~{3,})(?:markdown|md)[ \t]*\r?\n([\s\S]*?)\r?\n\1[ \t]*$/i,
+  );
+  if (outerFenceMatch?.[2]?.trim() && hasBalancedFences(outerFenceMatch[2])) {
+    return outerFenceMatch[2].trim();
   }
 
   return trimmed;
@@ -81,16 +118,15 @@ export function registerChecklistCommand(program: Command): void {
       const workspace = resolveWorkspace(process.cwd(), { ensureExclude: true });
       const config = loadConfig();
       const manifest = ensureTask(workspace, taskName);
+      const wasDesignHalted =
+        manifest.stage === 'design-halt' || Boolean(manifest.fatalContradiction);
 
       const contextPack = buildContextPack(workspace, {
         baseRef: opts.base,
         budgetChars: budgetChars ?? config.defaults.contextBudgetChars,
       });
 
-      const designMarkdown =
-        readTaskArtifact(workspace.rootDir, manifest.id, TASK_ARTIFACTS.designFinal) ??
-        readTaskArtifact(workspace.rootDir, manifest.id, TASK_ARTIFACTS.designV2) ??
-        readTaskArtifact(workspace.rootDir, manifest.id, TASK_ARTIFACTS.designV1);
+      const designMarkdown = loadEffectiveDesignSpec(workspace.rootDir, manifest.id);
       const codeReviewMarkdown = readTaskArtifact(
         workspace.rootDir,
         manifest.id,
@@ -108,6 +144,11 @@ export function registerChecklistCommand(program: Command): void {
       let finalMarkdown = skeleton.markdown;
       let modelIdUsed: string | null = null;
       const warnings: string[] = [];
+      if (wasDesignHalted) {
+        warnings.push(
+          `[DESIGN_HALT_ACTIVE] Task "${manifest.id}" still has an unresolved Stage 2 fatal_contradiction.`,
+        );
+      }
 
       if (useAi) {
         modelIdUsed = opts.model?.trim() || config.roles.critic;
@@ -150,7 +191,7 @@ export function registerChecklistCommand(program: Command): void {
       );
 
       const updatedManifest = updateTask(workspace.rootDir, manifest.id, {
-        stage: 'verified',
+        stage: wasDesignHalted ? manifest.stage : 'verified',
         artifacts: {
           verifyChecklist: TASK_ARTIFACTS.verifyChecklist,
         },

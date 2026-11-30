@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import type { Command } from 'commander';
+import { classifyFileExclusion } from '../context-pack.js';
 import { getTaskDir } from '../paths.js';
 import { renderDesignSkeleton } from '../prompts.js';
 import {
@@ -61,6 +62,14 @@ export function registerStartCommand(program: Command): void {
 
       if (opts.decisionsFile) {
         const resolvedDecisionsFile = path.resolve(cwd, opts.decisionsFile);
+        if (
+          classifyFileExclusion(opts.decisionsFile) === 'sensitive' ||
+          classifyFileExclusion(path.basename(resolvedDecisionsFile)) === 'sensitive'
+        ) {
+          throw new Error(
+            `Refusing to read sensitive file "${opts.decisionsFile}" into decisions.md (blocked by hard secret exclusion).`,
+          );
+        }
         if (!fs.existsSync(resolvedDecisionsFile)) {
           throw new Error(`Decisions file not found: ${resolvedDecisionsFile}`);
         }

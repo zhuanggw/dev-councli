@@ -1401,6 +1401,7 @@ describe('Milestone 4: 3-Repo (Vue + Python + Go) Core Workflow Commands End-to-
             promptChars: promptText.length,
             hasDeltaMarker: promptText.includes('--role delta'),
             hasDeltaSectionNote: promptText.includes('改为实时强一致扣减'),
+            hasDeltaDocInSpec: promptText.includes('04-design-delta.md'),
             hasEnvSecret: promptText.includes('DO_NOT_LEAK_SECRET'),
           }) + '\\n',
           'utf8',
@@ -2086,6 +2087,33 @@ describe('Milestone 4: 3-Repo (Vue + Python + Go) Core Workflow Commands End-to-
     expect(lastLog.isOpus).toBe(true);
     expect(lastLog.hasDeltaMarker).toBe(true);
     expect(lastLog.hasDeltaSectionNote).toBe(true);
+
+    // Downstream Stage 6 `review-code` MUST load `04-design-delta.md` so reviewers align with overridden assumption!
+    applyValidMultiRepoChanges();
+    const codeAfterDeltaRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-code', 'delta-flow', '--only', 'agy-neon', '--json']),
+    );
+    expect(codeAfterDeltaRes.error).toBeUndefined();
+    const logsAfterCode = fs
+      .readFileSync(invocationLogFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { hasDeltaDocInSpec: boolean });
+    expect(logsAfterCode[logsAfterCode.length - 1]!.hasDeltaDocInSpec).toBe(true);
+
+    // Sensitive files passed to `--decisions-file` or `review-design --input` MUST be blocked
+    const envPath = path.join(beRepo, '.env');
+    const blockedStartSecret = await captureCliStdout(() =>
+      runCli(['node', 'council', 'start', 'sec-block', '--decisions-file', envPath]),
+    );
+    expect(blockedStartSecret.error).toBeInstanceOf(Error);
+    expect((blockedStartSecret.error as Error).message).toMatch(/sensitive file/);
+
+    const blockedReviewSecret = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-design', 'delta-flow', '--input', envPath]),
+    );
+    expect(blockedReviewSecret.error).toBeInstanceOf(Error);
+    expect((blockedReviewSecret.error as Error).message).toMatch(/sensitive file/);
   });
 
   it('blocks review-code on fast-gate failure by default, preserves healthy peer cache on single-model failure, auto-merges consensus on --only retry, and respects --no-merge-cache', async () => {
@@ -2155,7 +2183,24 @@ describe('Milestone 4: 3-Repo (Vue + Python + Go) Core Workflow Commands End-to-
     expect(fs.existsSync(path.join(partialJson.cacheDir, 'agy-neon.json'))).toBe(true);
     expect(fs.existsSync(path.join(partialJson.cacheDir, 'agy-opus.json'))).toBe(false);
 
-    // 3. `agy-opus` recovers -> run `--only agy-opus` -> executes ONLY Opus and auto-merges cached Neon!
+    // Plant an out-of-role stale cache file (`codex-gpt5.json`) -> `--only agy-opus` must NOT merge it!
+    const neonCacheRaw = JSON.parse(
+      fs.readFileSync(path.join(partialJson.cacheDir, 'agy-neon.json'), 'utf8'),
+    ) as Record<string, unknown>;
+    fs.writeFileSync(
+      path.join(partialJson.cacheDir, 'codex-gpt5.json'),
+      JSON.stringify({
+        ...neonCacheRaw,
+        modelId: 'codex-gpt5',
+        parsed: {
+          ...(neonCacheRaw.parsed as Record<string, unknown>),
+          modelId: 'codex-gpt5',
+        },
+      }),
+      'utf8',
+    );
+
+    // 3. `agy-opus` recovers -> run `--only agy-opus` -> executes ONLY Opus and merges ONLY configured peer `agy-neon`!
     process.env.MOCK_COUNCIL_SCENARIO = 'happy';
     const logsBeforeOnly = fs.readFileSync(invocationLogFile, 'utf8').trim().split('\n').length;
 
@@ -2223,6 +2268,14 @@ describe('Milestone 4: 3-Repo (Vue + Python + Go) Core Workflow Commands End-to-
     expect(noMergeJson.mergedFromCacheModels).toEqual([]);
     expect(noMergeJson.review.models).toEqual(['agy-opus']);
     expect(noMergeJson.review.stats.consensusUpgraded).toBe(0);
+
+    // 5. Full run prunes out-of-role stale cache files (`codex-gpt5.json`)
+    await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-code', 'cache-merge', '--json']),
+    );
+    expect(fs.existsSync(path.join(partialJson.cacheDir, 'codex-gpt5.json'))).toBe(false);
+    expect(fs.existsSync(path.join(partialJson.cacheDir, 'agy-neon.json'))).toBe(true);
+    expect(fs.existsSync(path.join(partialJson.cacheDir, 'agy-opus.json'))).toBe(true);
   });
 });
 

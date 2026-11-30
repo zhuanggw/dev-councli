@@ -3,6 +3,7 @@ import path from 'node:path';
 import type { Command } from 'commander';
 import { invokeModel, runModelsParallel } from '../adapters/index.js';
 import { loadConfig } from '../config.js';
+import { classifyFileExclusion } from '../context-pack.js';
 import { buildDesignReviewPrompt } from '../prompts.js';
 import {
   mergeDesignReviews,
@@ -32,7 +33,6 @@ export interface ReviewDesignCliOptions {
   role?: string;
   parallel?: boolean;
   model?: string;
-  models?: string;
   only?: string;
   input?: string;
   section?: string;
@@ -72,6 +72,14 @@ function resolveInputDesignDoc(
   if (explicitInput?.trim()) {
     const rawInput = explicitInput.trim();
     const directPath = path.resolve(process.cwd(), rawInput);
+    if (
+      classifyFileExclusion(rawInput) === 'sensitive' ||
+      classifyFileExclusion(path.basename(directPath)) === 'sensitive'
+    ) {
+      throw new Error(
+        `Refusing to review sensitive file "${rawInput}" (blocked by hard secret exclusion).`,
+      );
+    }
     if (fs.existsSync(directPath) && fs.statSync(directPath).isFile()) {
       return {
         content: fs.readFileSync(directPath, 'utf8'),
@@ -142,8 +150,7 @@ export function registerReviewDesignCommand(program: Command): void {
     .argument('<task>', 'Task ID initialized under .dev-flow/<task>/')
     .option('-r, --role <role>', 'Review role: critic | judge | delta', 'critic')
     .option('--parallel', 'Run critic & judge models concurrently and merge findings', false)
-    .option('--model <id>', 'Override configured model ID for single-model review')
-    .option('--models <ids>', 'Comma-separated model IDs to run in --parallel mode')
+    .option('--model <id>', 'Override configured model ID (comma-separated allowed with --parallel)')
     .option('--only <model>', 'Run only a specific model ID (useful to retry a failed peer)')
     .option('--input <file>', 'Explicit input design markdown file path or task artifact name')
     .option('--section <note>', 'Revised section / assumption change note for --role delta')
@@ -207,8 +214,8 @@ export function registerReviewDesignCommand(program: Command): void {
         priorAssumptions: manifest.assumptions,
       });
 
-      const explicitModels = opts.models
-        ? opts.models
+      const explicitModels = opts.model
+        ? opts.model
             .split(',')
             .map((m) => m.trim())
             .filter(Boolean)
@@ -259,7 +266,6 @@ export function registerReviewDesignCommand(program: Command): void {
       } else {
         const chosenModelId =
           opts.only?.trim() ||
-          opts.model?.trim() ||
           explicitModels[0] ||
           config.roles[role];
 

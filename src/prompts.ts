@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { redactInlineSecrets } from './context-pack.js';
 import { canonicalizePath, getUserPromptsDir } from './paths.js';
 import type {
   ContextPack,
@@ -416,11 +417,14 @@ function formatReviewClosureSummary(
   );
 
   if (codeReviewMarkdown) {
-    const p0CrossMatches = codeReviewMarkdown.match(/\[P0 跨仓契约冲突\]/g)?.length ?? 0;
-    const p0Matches = codeReviewMarkdown.match(/###\s+.*\[P0(?:\s|\])/g)?.length ?? 0;
-    const p1Matches = codeReviewMarkdown.match(/###\s+.*\[P1(?:\s|\])/g)?.length ?? 0;
+    const p0CrossMatches =
+      codeReviewMarkdown.match(/^###\s+F-\d+\s+\[P0 跨仓契约冲突\]/gm)?.length ?? 0;
+    const p0Matches =
+      codeReviewMarkdown.match(/^###\s+F-\d+\s+\[P0(?:\s|\])/gm)?.length ?? 0;
+    const p1Matches =
+      codeReviewMarkdown.match(/^###\s+F-\d+\s+\[P1(?:\s|\])/gm)?.length ?? 0;
     lines.push(
-      `- **Stage 6 代码审查产物 (\`06-code-review.md\`)**: 已生成（检测到跨仓 P0 标记 ${p0CrossMatches} 处，P0 标题 ${p0Matches} 项，P1 标题 ${p1Matches} 项）`,
+      `- **Stage 6 代码审查产物 (\`06-code-review.md\`)**: 已生成（检测到 \`[P0 跨仓契约冲突]\` ${p0CrossMatches} 项，总 \`P0\` ${p0Matches} 项，\`P1\` ${p1Matches} 项）`,
     );
   } else {
     lines.push('- **Stage 6 代码审查产物 (`06-code-review.md`)**: 尚未生成（建议先执行 `council review-code`）');
@@ -504,7 +508,7 @@ export function buildDesignReviewPrompt(params: BuildDesignReviewPromptParams): 
     `## 本次审查任务上下文（Role: \`${params.role}\`）`,
     '',
     `- **Task ID**: \`${params.manifest.id}\``,
-    `- **Title**: ${params.manifest.title}`,
+    `- **Title**: ${redactInlineSecrets(params.manifest.title).text}`,
     `- **Current Stage**: \`${params.manifest.stage}\``,
     `- **Workspace Mode**: \`${params.workspace.mode}\``,
     `- **Input Document**: \`${params.designSourceFilename}\``,
@@ -521,7 +525,9 @@ export function buildDesignReviewPrompt(params: BuildDesignReviewPromptParams): 
     );
     if (params.deltaFocusNote?.trim()) {
       sections.push('');
-      sections.push(`**用户修订说明 / 聚焦章节**: ${params.deltaFocusNote.trim()}`);
+      sections.push(
+        `**用户修订说明 / 聚焦章节**: ${redactInlineSecrets(params.deltaFocusNote.trim()).text}`,
+      );
     }
     if (params.priorAssumptions && params.priorAssumptions.length > 0) {
       sections.push('');
@@ -536,18 +542,18 @@ export function buildDesignReviewPrompt(params: BuildDesignReviewPromptParams): 
 
   if (params.decisionsMarkdown?.trim()) {
     sections.push('### Stage 0 已拍板决策（`decisions.md`）');
-    sections.push(params.decisionsMarkdown.trim());
+    sections.push(redactInlineSecrets(params.decisionsMarkdown.trim()).text);
     sections.push('');
   }
 
   if (params.role !== 'critic' && params.criticMarkdown?.trim()) {
     sections.push('### Stage 2 对抗审查记录（`02-design-critic.md`）');
-    sections.push(params.criticMarkdown.trim());
+    sections.push(redactInlineSecrets(params.criticMarkdown.trim()).text);
     sections.push('');
   }
 
   sections.push(`### 待审查设计文档（\`${params.designSourceFilename}\`）`);
-  sections.push(params.designMarkdown.trim());
+  sections.push(redactInlineSecrets(params.designMarkdown.trim()).text);
   sections.push('');
   sections.push(
     '请严格保持只读模式，不修改任何文件，并按上方 Rubric 规定的 JSON Schema 输出单一合法 JSON 对象。',
@@ -581,7 +587,7 @@ export function buildCodeReviewPrompt(params: BuildCodeReviewPromptParams): {
     '## 本次代码审计任务上下文',
     '',
     `- **Task ID**: \`${params.manifest.id}\``,
-    `- **Title**: ${params.manifest.title}`,
+    `- **Title**: ${redactInlineSecrets(params.manifest.title).text}`,
     `- **Workspace Mode**: \`${params.workspace.mode}\``,
     ...(params.reviewerModelId ? [`- **Reviewer Model Slot**: \`${params.reviewerModelId}\``] : []),
     '',
@@ -601,7 +607,7 @@ export function buildCodeReviewPrompt(params: BuildCodeReviewPromptParams): {
       sections.push(`- **[${fg.repoName}] ${fg.tool}**: ${fg.summary}`);
       if (fg.stderr.trim()) {
         sections.push('```text');
-        sections.push(fg.stderr.trim().slice(0, 2000));
+        sections.push(redactInlineSecrets(fg.stderr.trim().slice(0, 2000)).text);
         sections.push('```');
       }
     }
@@ -610,13 +616,13 @@ export function buildCodeReviewPrompt(params: BuildCodeReviewPromptParams): {
 
   if (params.decisionsMarkdown?.trim()) {
     sections.push('### Stage 0 已拍板决策（`decisions.md`）');
-    sections.push(params.decisionsMarkdown.trim().slice(0, 8000));
+    sections.push(redactInlineSecrets(params.decisionsMarkdown.trim().slice(0, 8000)).text);
     sections.push('');
   }
 
   if (params.designMarkdown?.trim()) {
     sections.push('### 设计定稿 / Spec 参考（用于对齐验收）');
-    sections.push(params.designMarkdown.trim().slice(0, 20000));
+    sections.push(redactInlineSecrets(params.designMarkdown.trim().slice(0, 20000)).text);
     sections.push('');
   }
 
@@ -650,24 +656,24 @@ export function buildChecklistAiPrompt(params: BuildChecklistAiPromptParams): st
     '1. 保留完整的多仓发布顺序、回滚顺序与高危变更列表。',
     '2. 所有 SQL 必须严格为只读 `SELECT` 查询，严禁包含 `INSERT`/`UPDATE`/`DELETE`/`DROP`。',
     '3. 不要输出真实密钥或生产 Token，请使用环境变量占位符（如 `${TENANT_A_TOKEN}`）。',
-    '4. 请直接输出完整的最终 Markdown（或包含 `{"checklist_markdown": "..."}` 的 JSON 对象）。',
+    '4. 请直接输出完整的最终 Markdown（或输出仅含 `{"checklist_markdown": "..."}` 的单一 JSON 对象）。',
     '',
     '---',
     '',
     '## 离线骨架（待补全）',
-    params.offlineSkeleton,
+    redactInlineSecrets(params.offlineSkeleton).text,
     '',
   ];
 
   if (params.designMarkdown?.trim()) {
     sections.push('## 设计方案参考');
-    sections.push(params.designMarkdown.trim().slice(0, 16000));
+    sections.push(redactInlineSecrets(params.designMarkdown.trim().slice(0, 16000)).text);
     sections.push('');
   }
 
   if (params.codeReviewMarkdown?.trim()) {
     sections.push('## 代码审查结论参考');
-    sections.push(params.codeReviewMarkdown.trim().slice(0, 12000));
+    sections.push(redactInlineSecrets(params.codeReviewMarkdown.trim().slice(0, 12000)).text);
     sections.push('');
   }
 
