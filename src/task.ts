@@ -126,7 +126,7 @@ export function updateTask(
   patch: {
     stage?: TaskStage;
     fatalContradiction?: boolean;
-    fatalReason?: string;
+    fatalReason?: string | null;
     assumptions?: TaskAssumption[];
     artifacts?: Record<string, string>;
     title?: string;
@@ -146,7 +146,6 @@ export function updateTask(
     ...(patch.fatalContradiction !== undefined
       ? { fatalContradiction: patch.fatalContradiction }
       : {}),
-    ...(patch.fatalReason !== undefined ? { fatalReason: patch.fatalReason } : {}),
     ...(patch.assumptions !== undefined ? { assumptions: patch.assumptions } : {}),
     artifacts: {
       ...existing.artifacts,
@@ -154,6 +153,12 @@ export function updateTask(
     },
     updatedAt: new Date().toISOString(),
   };
+
+  if (patch.fatalReason === null) {
+    delete updated.fatalReason;
+  } else if (patch.fatalReason !== undefined) {
+    updated.fatalReason = patch.fatalReason;
+  }
 
   saveTask(workspaceRoot, updated);
   return updated;
@@ -177,6 +182,81 @@ export function getTaskArtifactPath(
     throw new Error(`Invalid artifact filename "${artifactFilename}".`);
   }
   return path.join(getTaskDir(workspaceRoot, taskId), trimmedArtifact);
+}
+
+export function readTaskArtifact(
+  workspaceRoot: string,
+  rawTaskName: string,
+  artifactFilename: string,
+): string | null {
+  const filePath = getTaskArtifactPath(workspaceRoot, rawTaskName, artifactFilename);
+  if (!fs.existsSync(filePath)) {
+    return null;
+  }
+  return fs.readFileSync(filePath, 'utf8');
+}
+
+export function writeTaskArtifact(
+  workspaceRoot: string,
+  rawTaskName: string,
+  artifactFilename: string,
+  markdownContent: string,
+): string {
+  const filePath = getTaskArtifactPath(workspaceRoot, rawTaskName, artifactFilename);
+  atomicWriteFileSync(
+    filePath,
+    markdownContent.endsWith('\n') ? markdownContent : `${markdownContent}\n`,
+  );
+  return filePath;
+}
+
+export function getCodeReviewRunsDir(workspaceRoot: string, rawTaskName: string): string {
+  const taskId = sanitizeTaskId(rawTaskName);
+  return path.join(getTaskDir(workspaceRoot, taskId), '.code-review-runs');
+}
+
+/**
+ * Loads the effective design specification for downstream Stage 6 (`review-code`) and Stage 8 (`checklist`):
+ * When `04-design-delta.md` exists, pins it above the base design artifact (`04-design-final.md` / `03-design-v2.md` / `01-design-v1.md`)
+ * so overridden `[架构联动]` assumptions take highest precedence during code review and checklist generation.
+ */
+export function loadEffectiveDesignSpec(
+  workspaceRoot: string,
+  rawTaskName: string,
+): string | null {
+  const deltaContent = readTaskArtifact(workspaceRoot, rawTaskName, TASK_ARTIFACTS.designDelta);
+  let baseContent: string | null = null;
+  let baseFilename: string | null = null;
+
+  for (const artifact of [
+    TASK_ARTIFACTS.designFinal,
+    TASK_ARTIFACTS.designV2,
+    TASK_ARTIFACTS.designV1,
+  ]) {
+    const candidate = readTaskArtifact(workspaceRoot, rawTaskName, artifact);
+    if (candidate && candidate.trim().length > 0) {
+      baseContent = candidate.trim();
+      baseFilename = artifact;
+      break;
+    }
+  }
+
+  const trimmedDelta = deltaContent?.trim() ?? '';
+  if (trimmedDelta && baseContent) {
+    return [
+      `> **增量复核最新修订（\`${TASK_ARTIFACTS.designDelta}\`，若与下方基线冲突以此为准）**:`,
+      '',
+      trimmedDelta,
+      '',
+      '---',
+      '',
+      `> **基线设计文档（\`${baseFilename}\`）**:`,
+      '',
+      baseContent,
+    ].join('\n');
+  }
+
+  return trimmedDelta || baseContent || null;
 }
 
 /**
