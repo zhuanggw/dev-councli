@@ -146,7 +146,7 @@ dev-council/
 - **验收标准**：三仓端到端集成测试跑通正常流、致命矛盾熔断流、`[架构联动]` 增量复核流与双模型共识合并流。
 
 ### Milestone 5：跨 5 工具一键装配、环境体检与真实 SaaS 实战验收
-- [ ] 定稿 `skills/saas-flow/SKILL.md`（含 Stage 0 四类提问红线、两段式干净会话口令、Phase B 一镜到底）与 Antigravity `council-reviewer.md`
-- [ ] 实现 `council install --target antigravity|dsh|cursor|codex|claude|all` 与 `council doctor`（含 `agy` 关闭 `Use AI Credits` 防扣费检查提示）
-- [ ] 编写 `README.md`，并在真实 Vue + Python (+ Go) SaaS 项目中实测完整需求做最终微调
+- [x] 定稿 `skills/saas-flow/SKILL.md`（含 Stage 0 四类提问红线、两段式干净会话口令、Phase B 一镜到底）与 Antigravity `council-reviewer.md`
+- [x] 实现 `council install --target antigravity|dsh|cursor|codex|claude|all` 与 `council doctor`（含 `agy` 关闭 `Use AI Credits` 防扣费检查提示）
+- [x] 编写 `README.md`，并在真实 Vue + Python (+ Go) SaaS 项目中实测完整需求做最终微调
 - **验收标准**：在真实开发环境中 0 API Key、0 手动切模型跑通需求，交互不超过 2~3 次，评审耗时与输出信噪比达标。

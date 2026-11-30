@@ -4,7 +4,9 @@ import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { assertNotRecursiveChild } from './adapters/index.js';
 import { registerChecklistCommand } from './commands/checklist.js';
+import { registerDoctorCommand } from './commands/doctor.js';
 import { registerInitCommand } from './commands/init.js';
+import { registerInstallCommand } from './commands/install.js';
 import { registerLinkCommands } from './commands/link.js';
 import { registerModelCommands } from './commands/model.js';
 import { registerReviewCodeCommand } from './commands/review-code.js';
@@ -27,6 +29,8 @@ export function createProgram(): Command {
     .version(COUNCIL_VERSION);
 
   registerInitCommand(program);
+  registerInstallCommand(program);
+  registerDoctorCommand(program);
   registerModelCommands(program);
   registerLinkCommands(program);
   registerStartCommand(program);

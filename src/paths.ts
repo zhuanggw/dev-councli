@@ -95,3 +95,43 @@ export function atomicWriteFileSync(targetPath: string, content: string): void {
     throw err;
   }
 }
+
+/**
+ * Looks up an environment variable key, matching case-insensitively on Windows
+ * (preferring an exact key match first, then the last matching case-insensitive entry).
+ */
+export function lookupEnvCaseInsensitive(
+  env: NodeJS.ProcessEnv,
+  key: string,
+  platform: NodeJS.Platform = process.platform,
+): string | undefined {
+  if (env[key] !== undefined) {
+    return env[key];
+  }
+  if (platform === 'win32') {
+    const upper = key.toUpperCase();
+    let matched: string | undefined;
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toUpperCase() === upper && v !== undefined) {
+        matched = v;
+      }
+    }
+    return matched;
+  }
+  return undefined;
+}
+
+/**
+ * Expands a leading `~` or `~/...` (`~\...`) against `userHome`.
+ */
+export function expandHomeTilde(rawPath: string, userHome: string = os.homedir()): string {
+  const trimmed = rawPath.trim();
+  if (trimmed === '~') {
+    return path.resolve(userHome);
+  }
+  if (trimmed.startsWith('~/') || trimmed.startsWith('~\\')) {
+    return path.resolve(userHome, trimmed.slice(2));
+  }
+  return path.resolve(trimmed);
+}
+
