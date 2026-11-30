@@ -23,7 +23,7 @@ const CONFIG_HEADER_COMMENT = [
   ' Tip for Antigravity (`agy`): disable "Use AI Credits" / overage auto-billing in settings to prevent unexpected charges.',
 ].join('\n');
 
-const VALID_ADAPTER_KINDS = new Set<AdapterKind>([
+export const VALID_ADAPTER_KINDS: ReadonlySet<AdapterKind> = new Set<AdapterKind>([
   'agy',
   'cursor',
   'codex',

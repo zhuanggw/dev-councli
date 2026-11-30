@@ -1387,7 +1387,7 @@ async function runGeminiLoop(params: {
   throw new Error('[api:gemini] Exceeded maximum tool turns without producing a response.');
 }
 
-function defaultApiKeyEnvForProvider(provider: ApiProvider): string {
+export function defaultApiKeyEnvForProvider(provider: ApiProvider): string {
   switch (provider) {
     case 'anthropic':
       return 'ANTHROPIC_API_KEY';

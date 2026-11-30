@@ -228,6 +228,15 @@ export function createTempPromptPayload(
 // Cross-Platform CLI Spawning (including Windows `.cmd`/`.bat` & Node `.mjs`)
 // ---------------------------------------------------------------------------
 
+const WINDOWS_RUNNABLE_EXTS = ['.exe', '.cmd', '.bat', '.com'] as const;
+
+export interface ExecutableProbeResult {
+  command: string;
+  found: boolean;
+  resolvedPath: string | null;
+  reason?: string;
+}
+
 function isFileExecutableCandidate(filePath: string): boolean {
   try {
     return fs.statSync(filePath).isFile();
@@ -236,48 +245,223 @@ function isFileExecutableCandidate(filePath: string): boolean {
   }
 }
 
-function getEnvPathValue(env: NodeJS.ProcessEnv): string {
-  for (const key of Object.keys(env)) {
-    if (key.toUpperCase() === 'PATH' && typeof env[key] === 'string') {
-      return env[key]!;
-    }
+function isPosixExecutableCandidate(filePath: string): {
+  exists: boolean;
+  executable: boolean;
+} {
+  if (!isFileExecutableCandidate(filePath)) {
+    return { exists: false, executable: false };
   }
-  return process.env.PATH ?? '';
+  try {
+    fs.accessSync(filePath, fs.constants.X_OK);
+    return { exists: true, executable: true };
+  } catch {
+    return { exists: true, executable: false };
+  }
 }
 
-function resolveWindowsExecutable(command: string, cwd: string, env: NodeJS.ProcessEnv): string | null {
-  const hasPathSep = command.includes('\\') || command.includes('/');
-  const ext = path.extname(command).toLowerCase();
-  const pathExts = ['.exe', '.cmd', '.bat', '.com'];
+function isNodeScriptCommand(command: string): boolean {
+  const lower = command.toLowerCase();
+  return lower.endsWith('.js') || lower.endsWith('.mjs') || lower.endsWith('.cjs');
+}
 
-  const checkBase = (basePath: string): string | null => {
-    if (ext) {
-      return isFileExecutableCandidate(basePath) ? basePath : null;
+function getEffectivePathValue(
+  env: NodeJS.ProcessEnv,
+  platform: NodeJS.Platform,
+): string {
+  if (platform === 'win32') {
+    if (typeof env.PATH === 'string') {
+      return env.PATH;
     }
-    for (const candidateExt of pathExts) {
-      const withExt = `${basePath}${candidateExt}`;
-      if (isFileExecutableCandidate(withExt)) {
-        return withExt;
+    let matched: string | undefined;
+    for (const [k, v] of Object.entries(env)) {
+      if (k.toUpperCase() === 'PATH' && typeof v === 'string') {
+        matched = v;
       }
     }
-    return isFileExecutableCandidate(basePath) ? basePath : null;
-  };
-
-  if (hasPathSep) {
-    const absCandidate = path.isAbsolute(command) ? command : path.resolve(cwd, command);
-    return checkBase(absCandidate);
+    return matched ?? '';
   }
+  return typeof env.PATH === 'string' ? env.PATH : '';
+}
 
-  // Never search `cwd` for bare command names so untrusted repositories cannot hijack CLI binaries on Windows
-  const searchDirs = getEnvPathValue(env).split(path.delimiter).filter(Boolean);
-  for (const dir of searchDirs) {
-    const hit = checkBase(path.join(dir, command));
-    if (hit) {
-      return hit;
+function resolveCommandAgainstCwd(
+  command: string,
+  cwd: string,
+  platform: NodeJS.Platform,
+): string {
+  if (path.isAbsolute(command)) {
+    return command;
+  }
+  if (platform === 'win32') {
+    if (/^[A-Za-z]:[\\/]/.test(command)) {
+      return command;
+    }
+    if (/^[A-Za-z]:/.test(command)) {
+      return path.win32.resolve(cwd, command);
     }
   }
+  return path.resolve(cwd, command);
+}
 
-  return null;
+/**
+ * Unified cross-platform executable resolver shared by CLI adapters and `council doctor`.
+ * Only matches extensions that `resolveSpawnTarget` can actually execute without `which`/`where`.
+ */
+export function resolveExecutableOnPath(
+  rawCommand: string,
+  options?: {
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+  },
+): ExecutableProbeResult {
+  const command = rawCommand.trim();
+  if (!command) {
+    return {
+      command: rawCommand,
+      found: false,
+      resolvedPath: null,
+      reason: 'empty command name',
+    };
+  }
+
+  const platform = options?.platform ?? process.platform;
+  const cwd = options?.cwd ?? process.cwd();
+  const env = options?.env ?? process.env;
+  const hasPathSep =
+    platform === 'win32'
+      ? command.includes('/') || command.includes('\\') || /^[A-Za-z]:/.test(command)
+      : command.includes('/');
+
+  // Node scripts (`.js`/`.mjs`/`.cjs`) are spawned directly via `process.execPath`
+  if (isNodeScriptCommand(command)) {
+    if (hasPathSep) {
+      const scriptPath = resolveCommandAgainstCwd(command, cwd, platform);
+      return isFileExecutableCandidate(scriptPath)
+        ? { command, found: true, resolvedPath: scriptPath }
+        : {
+            command,
+            found: false,
+            resolvedPath: null,
+            reason: `script file not found: ${scriptPath}`,
+          };
+    }
+    const delimiter = platform === 'win32' ? ';' : ':';
+    const dirs = getEffectivePathValue(env, platform)
+      .split(delimiter)
+      .map((d) => d.trim().replace(/^"(.*)"$/, '$1'))
+      .filter(Boolean);
+    for (const dir of dirs) {
+      const candidate = path.join(dir, command);
+      if (isFileExecutableCandidate(candidate)) {
+        return { command, found: true, resolvedPath: candidate };
+      }
+    }
+    return {
+      command,
+      found: false,
+      resolvedPath: null,
+      reason: `"${command}" not found on PATH`,
+    };
+  }
+
+  if (platform === 'win32') {
+    const ext = path.win32.extname(command).toLowerCase();
+    const checkBase = (basePath: string): string | null => {
+      if (ext) {
+        if (isFileExecutableCandidate(basePath)) {
+          return basePath;
+        }
+        if (!(WINDOWS_RUNNABLE_EXTS as readonly string[]).includes(ext)) {
+          for (const candidateExt of WINDOWS_RUNNABLE_EXTS) {
+            const withExt = `${basePath}${candidateExt}`;
+            if (isFileExecutableCandidate(withExt)) {
+              return withExt;
+            }
+          }
+        }
+        return null;
+      }
+      for (const candidateExt of WINDOWS_RUNNABLE_EXTS) {
+        const withExt = `${basePath}${candidateExt}`;
+        if (isFileExecutableCandidate(withExt)) {
+          return withExt;
+        }
+      }
+      return null;
+    };
+
+    if (hasPathSep) {
+      const absCandidate = resolveCommandAgainstCwd(command, cwd, 'win32');
+      const hit = checkBase(absCandidate);
+      return hit
+        ? { command, found: true, resolvedPath: hit }
+        : {
+            command,
+            found: false,
+            resolvedPath: null,
+            reason: `executable not found at ${absCandidate}`,
+          };
+    }
+
+    // Never search `cwd` for bare command names so untrusted repositories cannot hijack CLI binaries on Windows
+    const searchDirs = getEffectivePathValue(env, 'win32')
+      .split(';')
+      .map((d) => d.trim().replace(/^"(.*)"$/, '$1'))
+      .filter(Boolean);
+    for (const dir of searchDirs) {
+      const hit = checkBase(path.join(dir, command));
+      if (hit) {
+        return { command, found: true, resolvedPath: hit };
+      }
+    }
+    return {
+      command,
+      found: false,
+      resolvedPath: null,
+      reason: `"${command}" (${WINDOWS_RUNNABLE_EXTS.join('/')}) not found on PATH`,
+    };
+  }
+
+  // POSIX (`linux`, `darwin`, etc.)
+  if (hasPathSep) {
+    const absCandidate = path.resolve(cwd, command);
+    const check = isPosixExecutableCandidate(absCandidate);
+    return check.executable
+      ? { command, found: true, resolvedPath: absCandidate }
+      : {
+          command,
+          found: false,
+          resolvedPath: null,
+          reason: check.exists
+            ? `file exists without executable (+x) permission: ${absCandidate}`
+            : `executable not found at ${absCandidate}`,
+        };
+  }
+
+  const searchDirs = getEffectivePathValue(env, platform)
+    .split(':')
+    .map((d) => d.trim())
+    .filter(Boolean);
+  let nonExecutableMatch: string | null = null;
+  for (const dir of searchDirs) {
+    const candidate = path.join(dir, command);
+    const check = isPosixExecutableCandidate(candidate);
+    if (check.executable) {
+      return { command, found: true, resolvedPath: candidate };
+    }
+    if (check.exists && !nonExecutableMatch) {
+      nonExecutableMatch = candidate;
+    }
+  }
+  return {
+    command,
+    found: false,
+    resolvedPath: null,
+    reason: nonExecutableMatch
+      ? `found "${nonExecutableMatch}" on PATH, but missing executable (+x) permission`
+      : `"${command}" not found on PATH`,
+  };
 }
 
 function quoteCmdToken(token: string): string {
@@ -289,20 +473,21 @@ function quoteCmdToken(token: string): string {
   return escaped;
 }
 
-function resolveSpawnTarget(
+export function resolveSpawnTarget(
   command: string,
   args: string[],
   cwd: string,
   env: NodeJS.ProcessEnv,
 ): { file: string; args: string[]; windowsVerbatimArguments: boolean } {
-  const lowerCmd = command.toLowerCase();
-
   // Direct Node script support (cross-platform `.js` / `.mjs` / `.cjs` without shell/shebang friction)
-  if (lowerCmd.endsWith('.js') || lowerCmd.endsWith('.mjs') || lowerCmd.endsWith('.cjs')) {
-    const scriptPath =
-      path.isAbsolute(command) || command.includes('/') || command.includes('\\')
-        ? path.resolve(cwd, command)
-        : command;
+  if (isNodeScriptCommand(command)) {
+    const hasSep =
+      command.includes('/') ||
+      command.includes('\\') ||
+      (process.platform === 'win32' && /^[A-Za-z]:/.test(command));
+    const scriptPath = hasSep
+      ? resolveCommandAgainstCwd(command, cwd, process.platform)
+      : (resolveExecutableOnPath(command, { cwd, env }).resolvedPath ?? command);
     return {
       file: process.execPath,
       args: [scriptPath, ...args],
@@ -314,7 +499,11 @@ function resolveSpawnTarget(
     return { file: command, args, windowsVerbatimArguments: false };
   }
 
-  const resolvedWin = resolveWindowsExecutable(command, cwd, env);
+  const resolvedWin = resolveExecutableOnPath(command, {
+    cwd,
+    env,
+    platform: 'win32',
+  }).resolvedPath;
   if (!resolvedWin) {
     return { file: command, args, windowsVerbatimArguments: false };
   }

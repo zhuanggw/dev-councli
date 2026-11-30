@@ -52,9 +52,9 @@ description: "Subscription-first multi-model SaaS Vibe Coding workflow (Vue + Py
    - **清晰需求 0 提问穿透**：只要上述 4 类不可逆分叉无实质歧义，**禁止提问（0 提问）**，严禁就局部 UI 文案、字段命名细节、默认分页常数等小事打断用户，直接进入 Stage 1！
 4. **落盘前置决策**：生成简洁的 `task` 标识（如 `tenant-seat-quota`），运行：
    ```bash
-   # 有 Stage 0 点选结论时：
-   council start <task> --title "<需求标题>" --description "<一句话目标>" --decisions "<Stage 0 拍板摘要 Markdown>"
-   # 0 提问穿透时：
+   # 有 Stage 0 点选结论时（多行 Markdown 优先传 --decisions-file 避免跨平台 Shell 转义破坏）：
+   council start <task> --title "<需求标题>" --description "<一句话目标>" --decisions-file <临时或已写好的决策文件路径>
+   # 简短单行结论也可直接传 --decisions "<摘要>"；0 提问穿透时直接初始化：
    council start <task> --title "<需求标题>" --description "<一句话目标>"
    ```
    确保决策写入 `.dev-flow/<task>/decisions.md`，且所有关联仓库 `.git/info/exclude` 自动生效、`git status` 保持干净。

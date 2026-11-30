@@ -6,13 +6,18 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import YAML from 'yaml';
 import { resolveExecutableOnPath, runDoctor } from '../src/commands/doctor.js';
-import { MANAGED_BY_MARKER, runInstall } from '../src/commands/install.js';
+import {
+  buildCursorRuleMdc,
+  MANAGED_BY_MARKER,
+  runInstall,
+} from '../src/commands/install.js';
 import {
   initConfig,
   listModelsView,
   loadConfig,
   switchRoleModel,
 } from '../src/config.js';
+import { linkRepositories } from '../src/workspace.js';
 import { runCli } from '../src/index.js';
 import { getConfigFilePath } from '../src/paths.js';
 import {
@@ -309,16 +314,30 @@ describe('Milestone 5: Cross-Tool Skill Installer, dist/ Asset Resolution & Read
     // Reject path traversal attempts in loadBuiltinSkill
     expect(() => loadBuiltinSkill('../package.json')).toThrow(/traversal/);
 
-    // 2. Compiled `dist/` resolution from unrelated `cwd` (builds `dist/` first so CI `npm test` works before `npm run build`)
-    const tscBin = path.join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
-    const tsconfigPath = path.join(REPO_ROOT, 'tsconfig.json');
-    execFileSync(process.execPath, [tscBin, '-p', tsconfigPath], {
-      cwd: REPO_ROOT,
-      windowsHide: true,
-    });
-
-    const distPromptsUrl = pathToFileURL(path.join(REPO_ROOT, 'dist', 'prompts.js')).href;
+    // 2. Compiled `dist/` resolution from unrelated `cwd` (compiles only when `dist/` is missing or stale, e.g. on fresh CI checkout)
+    const distPromptsPath = path.join(REPO_ROOT, 'dist', 'prompts.js');
     const distCliPath = path.join(REPO_ROOT, 'dist', 'index.js');
+    const srcNewestMtime = Math.max(
+      fs.statSync(path.join(REPO_ROOT, 'src', 'prompts.ts')).mtimeMs,
+      fs.statSync(path.join(REPO_ROOT, 'src', 'commands', 'install.ts')).mtimeMs,
+      fs.statSync(path.join(REPO_ROOT, 'src', 'commands', 'doctor.ts')).mtimeMs,
+    );
+    const needsDistBuild =
+      !fs.existsSync(distPromptsPath) ||
+      !fs.existsSync(distCliPath) ||
+      fs.statSync(distPromptsPath).mtimeMs < srcNewestMtime ||
+      fs.statSync(distCliPath).mtimeMs < srcNewestMtime;
+
+    if (needsDistBuild) {
+      const tscBin = path.join(REPO_ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
+      const tsconfigPath = path.join(REPO_ROOT, 'tsconfig.json');
+      execFileSync(process.execPath, [tscBin, '-p', tsconfigPath], {
+        cwd: REPO_ROOT,
+        windowsHide: true,
+      });
+    }
+
+    const distPromptsUrl = pathToFileURL(distPromptsPath).href;
 
     const probeJson = execFileSync(
       process.execPath,
@@ -865,5 +884,161 @@ describe('Milestone 5: Cross-Tool Skill Installer, dist/ Asset Resolution & Read
     expect(strictFailOut).not.toContain(leakedToken);
     expect(caughtErr).toBeInstanceOf(CliExitError);
     expect((caughtErr as CliExitError).exitCode).toBe(1);
+  });
+
+  it('covers adversarial install/doctor edge cases: CRLF/BOM .mdc, CODEX_HOME tilde, .ps1 exclusion, python3 stub fallback, broken YAML isolation, baseUrlEnv URL guard, and broken links', async () => {
+    // 1. `buildCursorRuleMdc` strips BOM, normalizes CRLF -> LF, and inherits SKILL.md description
+    const crlfSkill =
+      '\uFEFF---\r\nname: saas-flow\r\ndescription: "Custom SaaS description"\r\n---\r\n\r\n# Body\r\nLine 2\r\n';
+    const mdc = buildCursorRuleMdc(crlfSkill);
+    expect(mdc.includes('\r\n')).toBe(false);
+    const mdcFm = parseMarkdownFrontmatter(mdc);
+    expect(mdcFm.description).toBe('Custom SaaS description');
+    expect(mdcFm.alwaysApply).toBe(false);
+
+    // 2. `CODEX_HOME=~/custom-codex` expands against `userHome`, and invalid `--target`/`--scope` throw
+    const tildeCodexRes = runInstall({
+      targets: 'codex',
+      scope: 'global',
+      userHome: fakeUserHome,
+      councilHomeDir: councilHome,
+      env: { CODEX_HOME: '~/my-codex' },
+    });
+    expect(tildeCodexRes.items[0]?.path).toBe(
+      path.join(fakeUserHome, 'my-codex', 'skills', 'saas-flow', 'SKILL.md'),
+    );
+    expect(() => runInstall({ targets: 'vscode', userHome: fakeUserHome })).toThrow(
+      /Unknown install target/,
+    );
+    expect(() => runInstall({ scope: 'project', userHome: fakeUserHome })).toThrow(
+      /Invalid --scope/,
+    );
+
+    // Human-readable `council install --dry-run` output
+    const humanInstallOut = await captureStdout(() =>
+      runCli([
+        'node',
+        'council',
+        'install',
+        '--target',
+        'dsh',
+        '--user-home',
+        fakeUserHome,
+        '--dry-run',
+      ]),
+    );
+    expect(humanInstallOut).toContain('[DRY-RUN]');
+    expect(humanInstallOut).toContain('[WOULD-ADD]');
+
+    // 3. Windows `.ps1` in `PATHEXT` is NOT falsely treated as runnable (matches adapter spawn rules)
+    const ps1Dir = path.join(tmpRoot, 'ps1-bin');
+    fs.mkdirSync(ps1Dir, { recursive: true });
+    fs.writeFileSync(path.join(ps1Dir, 'agy.ps1'), 'Write-Output "hi"\r\n', 'utf8');
+    expect(
+      resolveExecutableOnPath('agy', {
+        cwd: tmpRoot,
+        env: { Path: ps1Dir, PATHEXT: '.COM;.EXE;.BAT;.CMD;.PS1' },
+        platform: 'win32',
+      }).found,
+    ).toBe(false);
+
+    // 4. Broken `python3` stub (simulating WindowsApps stub) falls back to working `python`
+    const pyFallbackBin = path.join(tmpRoot, 'py-fallback-bin');
+    installMockExecutable(
+      pyFallbackBin,
+      'git',
+      'process.stdout.write("git version 2.45.0\\n");\n',
+    );
+    installMockExecutable(
+      pyFallbackBin,
+      'python3',
+      'process.stderr.write("Microsoft Store stub\\n"); process.exit(9009);\n',
+    );
+    installMockExecutable(
+      pyFallbackBin,
+      'python',
+      'process.stdout.write("Python 3.12.4\\n");\n',
+    );
+    installMockExecutable(pyFallbackBin, 'agy');
+
+    initConfig({ homeDir: councilHome });
+    const pyFallbackReport = runDoctor({
+      cwd: tmpRoot,
+      homeDir: councilHome,
+      env: { DEV_COUNCIL_HOME: councilHome, PATH: pyFallbackBin },
+    });
+    const pyDetails = pyFallbackReport.checks.find((c) => c.id === 'toolchain')?.details as {
+      python: { ok: boolean; version?: string };
+    };
+    expect(pyDetails.python.ok).toBe(true);
+    expect(pyDetails.python.version).toContain('Python 3.12.4');
+
+    // 5. Broken YAML in `config.yaml` fails `config` check WITHOUT cascading into bogus `agy` errors
+    fs.writeFileSync(getConfigFilePath(councilHome), 'roles: [unterminated\n', 'utf8');
+    const brokenYamlReport = runDoctor({
+      cwd: tmpRoot,
+      homeDir: councilHome,
+      env: { DEV_COUNCIL_HOME: councilHome, PATH: path.join(tmpRoot, 'empty-bin') },
+    });
+    expect(brokenYamlReport.checks.find((c) => c.id === 'config')?.status).toBe('fail');
+    expect(brokenYamlReport.checks.find((c) => c.id === 'subscription-cli')?.status).toBe('warn');
+    expect(brokenYamlReport.checks.find((c) => c.id === 'agy-credits-guard')?.status).toBe('pass');
+
+    // 6. Literal URL with embedded token in `baseUrlEnv` is rejected and never leaked
+    const embeddedUrlSecret = 'https://user:superSecretToken999@api.example.com/v1';
+    fs.writeFileSync(
+      getConfigFilePath(councilHome),
+      [
+        'version: 1',
+        'roles:',
+        '  critic: agy-neon',
+        '  judge: agy-opus',
+        '  delta: agy-opus',
+        '  code_reviewers: [agy-neon]',
+        'models:',
+        '  api-openai:',
+        '    adapter: api',
+        '    model: gpt-4.1',
+        `    baseUrlEnv: "${embeddedUrlSecret}"`,
+        'defaults:',
+        '  protectAiCredits: false',
+      ].join('\n'),
+      'utf8',
+    );
+    const badBaseUrlReport = runDoctor({
+      cwd: tmpRoot,
+      homeDir: councilHome,
+      env: { DEV_COUNCIL_HOME: councilHome, PATH: pyFallbackBin },
+    });
+    const serializedBadUrl = JSON.stringify(badBaseUrlReport);
+    expect(serializedBadUrl).not.toContain('superSecretToken999');
+    expect(badBaseUrlReport.checks.find((c) => c.id === 'config')?.status).toBe('fail');
+    expect(badBaseUrlReport.checks.find((c) => c.id === 'agy-credits-guard')?.status).toBe('pass');
+
+    // 7. Workspace Check 5: `pass` when `.git/info/exclude` is configured; warns with path when all linked repos are deleted
+    initConfig({ homeDir: councilHome, force: true });
+    const anchorDir = path.join(tmpRoot, 'linked-anchor');
+    const vanishRepo = path.join(tmpRoot, 'vanish-repo');
+    fs.mkdirSync(anchorDir, { recursive: true });
+    fs.mkdirSync(vanishRepo, { recursive: true });
+    execFileSync('git', ['init', '-q', '-b', 'main'], { cwd: vanishRepo });
+
+    linkRepositories(anchorDir, [{ path: vanishRepo }], { homeDir: councilHome });
+    const healthyWsReport = runDoctor({
+      cwd: anchorDir,
+      homeDir: councilHome,
+      env: { DEV_COUNCIL_HOME: councilHome, PATH: pyFallbackBin },
+    });
+    expect(healthyWsReport.checks.find((c) => c.id === 'workspace')?.status).toBe('pass');
+
+    fs.rmSync(vanishRepo, { recursive: true, force: true });
+    const vanishedWsReport = runDoctor({
+      cwd: anchorDir,
+      homeDir: councilHome,
+      env: { DEV_COUNCIL_HOME: councilHome, PATH: pyFallbackBin },
+    });
+    const vanishedWsCheck = vanishedWsReport.checks.find((c) => c.id === 'workspace');
+    expect(vanishedWsCheck?.status).toBe('warn');
+    expect(vanishedWsCheck?.summary).toContain('missing repository path');
   });
 });

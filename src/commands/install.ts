@@ -2,12 +2,15 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Command } from 'commander';
+import YAML from 'yaml';
 import { initConfig } from '../config.js';
 import {
   atomicWriteFileSync,
   DEV_COUNCIL_DIR_NAME,
+  expandHomeTilde,
   getConfigFilePath,
   getCouncilHomeDir,
+  lookupEnvCaseInsensitive,
 } from '../paths.js';
 import {
   loadBuiltinSkill,
@@ -65,55 +68,12 @@ interface PlannedInstallItem {
   content: string;
 }
 
-function lookupEnvValue(env: NodeJS.ProcessEnv, key: string): string | undefined {
-  if (env[key] !== undefined) {
-    return env[key];
-  }
-  if (process.platform === 'win32') {
-    const upper = key.toUpperCase();
-    for (const [k, v] of Object.entries(env)) {
-      if (k.toUpperCase() === upper) {
-        return v;
-      }
-    }
-  }
-  return undefined;
-}
-
 export function parseInstallTargets(raw: string | InstallTarget[] | undefined): InstallTarget[] {
-  if (Array.isArray(raw)) {
-    if (raw.length === 0) {
-      throw new Error(
-        `At least one install target must be specified. Valid targets: ${ALL_INSTALL_TARGETS.join(', ')}, all`,
-      );
-    }
-    const deduped: InstallTarget[] = [];
-    for (const item of raw) {
-      const normalized = String(item).trim().toLowerCase();
-      if (!VALID_TARGETS_SET.has(normalized) || normalized === 'all') {
-        if (normalized === 'all') {
-          return [...ALL_INSTALL_TARGETS];
-        }
-        throw new Error(
-          `Unknown install target "${String(item)}". Valid targets: ${ALL_INSTALL_TARGETS.join(', ')}, all`,
-        );
-      }
-      if (!deduped.includes(normalized as InstallTarget)) {
-        deduped.push(normalized as InstallTarget);
-      }
-    }
-    return deduped;
-  }
+  const rawTokens = Array.isArray(raw)
+    ? raw.map((item) => String(item))
+    : (raw ?? 'all').split(',');
 
-  const input = (raw ?? 'all').trim();
-  if (!input) {
-    throw new Error(
-      `Install --target cannot be empty. Valid targets: ${ALL_INSTALL_TARGETS.join(', ')}, all`,
-    );
-  }
-
-  const tokens = input
-    .split(',')
+  const tokens = rawTokens
     .map((t) => t.trim().toLowerCase())
     .filter((t) => t.length > 0);
 
@@ -131,11 +91,9 @@ export function parseInstallTargets(raw: string | InstallTarget[] | undefined): 
     }
   }
 
-  if (tokens.includes('all')) {
-    return [...ALL_INSTALL_TARGETS];
-  }
-
-  return Array.from(new Set(tokens as InstallTarget[]));
+  return tokens.includes('all')
+    ? [...ALL_INSTALL_TARGETS]
+    : Array.from(new Set(tokens as InstallTarget[]));
 }
 
 export function parseInstallScope(raw: string | undefined): InstallScope {
@@ -152,17 +110,33 @@ export function isManagedByDevCouncil(content: string): boolean {
 
 /**
  * Converts `skills/saas-flow/SKILL.md` into Cursor `.cursor/rules/saas-flow.mdc`
- * with `alwaysApply: false` frontmatter and the `dev-council` managed marker.
+ * with normalized LF endings, derived `description`, and `alwaysApply: false`.
  */
 export function buildCursorRuleMdc(skillMarkdown: string): string {
-  const strippedFrontmatter = skillMarkdown.replace(/^---[ \t]*\r?\n[\s\S]*?\r?\n---[ \t]*\r?\n*/, '');
-  const bodyWithMarker = strippedFrontmatter.includes(MANAGED_BY_MARKER)
-    ? strippedFrontmatter.trimStart()
-    : `${MANAGED_BY_MARKER}\n\n${strippedFrontmatter.trimStart()}`;
+  const normalizedLf = skillMarkdown.replace(/^\uFEFF/, '').replace(/\r\n/g, '\n');
+  let description =
+    'Subscription-first multi-model SaaS Vibe Coding workflow (/saas-flow & /saas-flow impl <task>) powered by dev-council (`council`)';
+
+  const fmMatch = normalizedLf.match(/^---[ \t]*\n([\s\S]*?)\n---[ \t]*\n*/);
+  if (fmMatch?.[1]) {
+    try {
+      const parsedFm = YAML.parse(fmMatch[1]) as { description?: unknown } | null;
+      if (typeof parsedFm?.description === 'string' && parsedFm.description.trim().length > 0) {
+        description = parsedFm.description.trim();
+      }
+    } catch {
+      // Keep fallback description
+    }
+  }
+
+  const strippedBody = fmMatch ? normalizedLf.slice(fmMatch[0].length) : normalizedLf;
+  const bodyWithMarker = strippedBody.includes(MANAGED_BY_MARKER)
+    ? strippedBody.trimStart()
+    : `${MANAGED_BY_MARKER}\n\n${strippedBody.trimStart()}`;
 
   return [
     '---',
-    'description: "Subscription-first multi-model SaaS Vibe Coding workflow (/saas-flow & /saas-flow impl <task>) powered by dev-council (`council`)"',
+    `description: ${JSON.stringify(description)}`,
     'alwaysApply: false',
     '---',
     '',
@@ -178,9 +152,12 @@ function resolveInstallCouncilHome(
   if (explicitCouncilHome?.trim()) {
     return path.resolve(explicitCouncilHome.trim());
   }
-  const envCouncilHome = lookupEnvValue(env, 'DEV_COUNCIL_HOME')?.trim();
+  const envCouncilHome = lookupEnvCaseInsensitive(env, 'DEV_COUNCIL_HOME')?.trim();
   if (envCouncilHome) {
-    return path.resolve(envCouncilHome);
+    return expandHomeTilde(
+      envCouncilHome,
+      explicitUserHome?.trim() ? path.resolve(explicitUserHome.trim()) : os.homedir(),
+    );
   }
   if (explicitUserHome?.trim()) {
     return path.join(path.resolve(explicitUserHome.trim()), DEV_COUNCIL_DIR_NAME);
@@ -188,157 +165,61 @@ function resolveInstallCouncilHome(
   return getCouncilHomeDir();
 }
 
-function resolveCodexGlobalBaseDir(userHome: string, env: NodeJS.ProcessEnv): string {
-  const codexHome = lookupEnvValue(env, 'CODEX_HOME')?.trim();
-  if (codexHome) {
-    return path.resolve(codexHome);
-  }
-  return path.join(userHome, '.codex');
-}
-
-function buildPlannedItemsForTarget(params: {
-  target: InstallTarget;
+function buildPlannedItems(params: {
+  targets: InstallTarget[];
   scope: InstallScope;
   userHome: string;
   workspaceRoot?: string;
   env: NodeJS.ProcessEnv;
-  skillContent: string;
-  reviewerAgentContent: string;
-  cursorRuleContent: string;
+  assets: Record<InstallFileKind, string>;
 }): PlannedInstallItem[] {
-  const {
-    target,
-    scope,
-    userHome,
-    workspaceRoot,
-    env,
-    skillContent,
-    reviewerAgentContent,
-    cursorRuleContent,
-  } = params;
+  const { targets, scope, userHome, workspaceRoot, env, assets } = params;
+  const rawCodexHome = lookupEnvCaseInsensitive(env, 'CODEX_HOME')?.trim();
+  const codexGlobalBase = rawCodexHome
+    ? expandHomeTilde(rawCodexHome, userHome)
+    : path.join(userHome, '.codex');
 
-  if (scope === 'global') {
-    switch (target) {
-      case 'antigravity':
-        return [
-          {
-            target: 'antigravity',
-            kind: 'skill',
-            path: path.join(userHome, '.gemini', 'antigravity', 'skills', 'saas-flow', 'SKILL.md'),
-            content: skillContent,
-          },
-          {
-            target: 'antigravity',
-            kind: 'skill',
-            path: path.join(userHome, '.gemini', 'config', 'skills', 'saas-flow', 'SKILL.md'),
-            content: skillContent,
-          },
-          {
-            target: 'antigravity',
-            kind: 'agent',
-            path: path.join(userHome, '.gemini', 'antigravity', 'agents', 'council-reviewer.md'),
-            content: reviewerAgentContent,
-          },
-        ];
-      case 'dsh':
-        return [
-          {
-            target: 'dsh',
-            kind: 'skill',
-            path: path.join(userHome, '.dsh', 'skills', 'saas-flow', 'SKILL.md'),
-            content: skillContent,
-          },
-        ];
-      case 'cursor':
-        return [
-          {
-            target: 'cursor',
-            kind: 'skill',
-            path: path.join(userHome, '.cursor', 'skills', 'saas-flow', 'SKILL.md'),
-            content: skillContent,
-          },
-        ];
-      case 'codex':
-        return [
-          {
-            target: 'codex',
-            kind: 'skill',
-            path: path.join(resolveCodexGlobalBaseDir(userHome, env), 'skills', 'saas-flow', 'SKILL.md'),
-            content: skillContent,
-          },
-        ];
-      case 'claude':
-        return [
-          {
-            target: 'claude',
-            kind: 'skill',
-            path: path.join(userHome, '.claude', 'skills', 'saas-flow', 'SKILL.md'),
-            content: skillContent,
-          },
-        ];
+  type EntrySpec = [InstallFileKind, ...string[]];
+  const globalSpecs: Record<InstallTarget, EntrySpec[]> = {
+    antigravity: [
+      ['skill', userHome, '.gemini', 'antigravity', 'skills', 'saas-flow', 'SKILL.md'],
+      ['skill', userHome, '.gemini', 'config', 'skills', 'saas-flow', 'SKILL.md'],
+      ['agent', userHome, '.gemini', 'antigravity', 'agents', 'council-reviewer.md'],
+    ],
+    dsh: [['skill', userHome, '.dsh', 'skills', 'saas-flow', 'SKILL.md']],
+    cursor: [['skill', userHome, '.cursor', 'skills', 'saas-flow', 'SKILL.md']],
+    codex: [['skill', codexGlobalBase, 'skills', 'saas-flow', 'SKILL.md']],
+    claude: [['skill', userHome, '.claude', 'skills', 'saas-flow', 'SKILL.md']],
+  };
+
+  const root = workspaceRoot ?? '';
+  const workspaceSpecs: Record<InstallTarget, EntrySpec[]> = {
+    antigravity: [
+      ['skill', root, '.agents', 'skills', 'saas-flow', 'SKILL.md'],
+      ['agent', root, '.agents', 'agents', 'council-reviewer.md'],
+    ],
+    dsh: [['skill', root, '.dsh', 'skills', 'saas-flow', 'SKILL.md']],
+    cursor: [
+      ['skill', root, '.cursor', 'skills', 'saas-flow', 'SKILL.md'],
+      ['cursor-rule', root, '.cursor', 'rules', 'saas-flow.mdc'],
+    ],
+    codex: [['skill', root, '.codex', 'skills', 'saas-flow', 'SKILL.md']],
+    claude: [['skill', root, '.claude', 'skills', 'saas-flow', 'SKILL.md']],
+  };
+
+  const specTable = scope === 'global' ? globalSpecs : workspaceSpecs;
+  const planned: PlannedInstallItem[] = [];
+  for (const target of targets) {
+    for (const [kind, ...segments] of specTable[target]) {
+      planned.push({
+        target,
+        kind,
+        path: path.join(...segments),
+        content: assets[kind],
+      });
     }
   }
-
-  const root = workspaceRoot!;
-  switch (target) {
-    case 'antigravity':
-      return [
-        {
-          target: 'antigravity',
-          kind: 'skill',
-          path: path.join(root, '.agents', 'skills', 'saas-flow', 'SKILL.md'),
-          content: skillContent,
-        },
-        {
-          target: 'antigravity',
-          kind: 'agent',
-          path: path.join(root, '.agents', 'agents', 'council-reviewer.md'),
-          content: reviewerAgentContent,
-        },
-      ];
-    case 'dsh':
-      return [
-        {
-          target: 'dsh',
-          kind: 'skill',
-          path: path.join(root, '.dsh', 'skills', 'saas-flow', 'SKILL.md'),
-          content: skillContent,
-        },
-      ];
-    case 'cursor':
-      return [
-        {
-          target: 'cursor',
-          kind: 'skill',
-          path: path.join(root, '.cursor', 'skills', 'saas-flow', 'SKILL.md'),
-          content: skillContent,
-        },
-        {
-          target: 'cursor',
-          kind: 'cursor-rule',
-          path: path.join(root, '.cursor', 'rules', 'saas-flow.mdc'),
-          content: cursorRuleContent,
-        },
-      ];
-    case 'codex':
-      return [
-        {
-          target: 'codex',
-          kind: 'skill',
-          path: path.join(root, '.codex', 'skills', 'saas-flow', 'SKILL.md'),
-          content: skillContent,
-        },
-      ];
-    case 'claude':
-      return [
-        {
-          target: 'claude',
-          kind: 'skill',
-          path: path.join(root, '.claude', 'skills', 'saas-flow', 'SKILL.md'),
-          content: skillContent,
-        },
-      ];
-  }
+  return planned;
 }
 
 function applyPlannedItem(
@@ -349,8 +230,7 @@ function applyPlannedItem(
   try {
     lstat = fs.lstatSync(item.path);
   } catch (err) {
-    const code = (err as NodeJS.ErrnoException | undefined)?.code;
-    if (code !== 'ENOENT') {
+    if ((err as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') {
       throw err;
     }
   }
@@ -359,12 +239,7 @@ function applyPlannedItem(
     if (!options.dryRun) {
       atomicWriteFileSync(item.path, item.content);
     }
-    return {
-      target: item.target,
-      kind: item.kind,
-      path: item.path,
-      action: 'created',
-    };
+    return { target: item.target, kind: item.kind, path: item.path, action: 'created' };
   }
 
   if (lstat.isSymbolicLink()) {
@@ -378,16 +253,10 @@ function applyPlannedItem(
       };
     }
     if (!options.dryRun) {
-      // Unlink first so Windows fallback writes can never traverse through the symlink target
       fs.unlinkSync(item.path);
       atomicWriteFileSync(item.path, item.content);
     }
-    return {
-      target: item.target,
-      kind: item.kind,
-      path: item.path,
-      action: 'updated',
-    };
+    return { target: item.target, kind: item.kind, path: item.path, action: 'updated' };
   }
 
   if (!lstat.isFile()) {
@@ -401,26 +270,14 @@ function applyPlannedItem(
   }
 
   const existingContent = fs.readFileSync(item.path, 'utf8');
-  const managed = isManagedByDevCouncil(existingContent);
-
-  if (managed) {
+  if (isManagedByDevCouncil(existingContent)) {
     if (existingContent === item.content) {
-      return {
-        target: item.target,
-        kind: item.kind,
-        path: item.path,
-        action: 'unchanged',
-      };
+      return { target: item.target, kind: item.kind, path: item.path, action: 'unchanged' };
     }
     if (!options.dryRun) {
       atomicWriteFileSync(item.path, item.content);
     }
-    return {
-      target: item.target,
-      kind: item.kind,
-      path: item.path,
-      action: 'updated',
-    };
+    return { target: item.target, kind: item.kind, path: item.path, action: 'updated' };
   }
 
   if (!options.force) {
@@ -436,12 +293,7 @@ function applyPlannedItem(
   if (!options.dryRun) {
     atomicWriteFileSync(item.path, item.content);
   }
-  return {
-    target: item.target,
-    kind: item.kind,
-    path: item.path,
-    action: 'updated',
-  };
+  return { target: item.target, kind: item.kind, path: item.path, action: 'updated' };
 }
 
 export function runInstall(options?: RunInstallOptions): InstallReport {
@@ -461,6 +313,10 @@ export function runInstall(options?: RunInstallOptions): InstallReport {
   const userHome = options?.userHome?.trim()
     ? path.resolve(options.userHome.trim())
     : os.homedir();
+  if (fs.existsSync(userHome) && !fs.statSync(userHome).isDirectory()) {
+    throw new Error(`--user-home path exists and is not a directory: ${userHome}`);
+  }
+
   const councilHomeDir = resolveInstallCouncilHome(
     options?.councilHomeDir,
     options?.userHome,
@@ -473,32 +329,26 @@ export function runInstall(options?: RunInstallOptions): InstallReport {
     if (!fs.existsSync(baseCwd) || !fs.statSync(baseCwd).isDirectory()) {
       throw new Error(`Workspace directory does not exist: ${baseCwd}`);
     }
-    const workspace = resolveWorkspace(baseCwd, {
+    workspaceRoot = resolveWorkspace(baseCwd, {
       homeDir: councilHomeDir,
       ensureExclude: false,
-    });
-    workspaceRoot = workspace.rootDir;
+    }).rootDir;
   }
 
-  const skillAsset = loadBuiltinSkill(SKILL_NAMES.saasFlow);
-  const reviewerAgentAsset = loadBuiltinTemplate(TEMPLATE_NAMES.councilReviewerAgent);
-  const cursorRuleContent = buildCursorRuleMdc(skillAsset.content);
-
-  const planned: PlannedInstallItem[] = [];
-  for (const target of targets) {
-    planned.push(
-      ...buildPlannedItemsForTarget({
-        target,
-        scope,
-        userHome,
-        workspaceRoot,
-        env,
-        skillContent: skillAsset.content,
-        reviewerAgentContent: reviewerAgentAsset.content,
-        cursorRuleContent,
-      }),
-    );
-  }
+  const skillContent = loadBuiltinSkill(SKILL_NAMES.saasFlow).content;
+  const reviewerAgentContent = loadBuiltinTemplate(TEMPLATE_NAMES.councilReviewerAgent).content;
+  const planned = buildPlannedItems({
+    targets,
+    scope,
+    userHome,
+    workspaceRoot,
+    env,
+    assets: {
+      skill: skillContent,
+      agent: reviewerAgentContent,
+      'cursor-rule': buildCursorRuleMdc(skillContent),
+    },
+  });
 
   const items = planned.map((item) => applyPlannedItem(item, { force, dryRun }));
 
@@ -507,7 +357,6 @@ export function runInstall(options?: RunInstallOptions): InstallReport {
   let configPath = getConfigFilePath(councilHomeDir);
 
   if (!dryRun) {
-    // Ensure ~/.dev-council/config.yaml exists without wiping user's existing role customizations
     const cfgRes = initConfig({ homeDir: councilHomeDir, force: false });
     configInitialized = true;
     configCreated = cfgRes.created;
@@ -542,16 +391,11 @@ function formatActionLabel(action: InstallFileAction, dryRun: boolean): string {
   if (!dryRun) {
     return action.toUpperCase().padEnd(9);
   }
-  switch (action) {
-    case 'created':
-      return 'WOULD-ADD';
-    case 'updated':
-      return 'WOULD-UPD';
-    case 'unchanged':
-      return 'UNCHANGED';
-    case 'skipped':
-      return 'SKIPPED  ';
-  }
+  return action === 'created'
+    ? 'WOULD-ADD'
+    : action === 'updated'
+      ? 'WOULD-UPD'
+      : action.toUpperCase().padEnd(9);
 }
 
 export function registerInstallCommand(program: Command): void {
@@ -606,15 +450,8 @@ export function registerInstallCommand(program: Command): void {
       process.stdout.write(
         `\nSummary: total=${report.summary.total}, created=${report.summary.created}, updated=${report.summary.updated}, unchanged=${report.summary.unchanged}, skipped=${report.summary.skipped}\n`,
       );
-
-      if (!report.dryRun) {
-        process.stdout.write(
-          `Global Config: ${report.configPath} (${report.configCreated ? 'created' : 'ready'})\n`,
-        );
-      } else {
-        process.stdout.write(
-          `Global Config: ${report.configPath} (not modified in --dry-run)\n`,
-        );
-      }
+      process.stdout.write(
+        `Global Config: ${report.configPath} (${report.dryRun ? 'not modified in --dry-run' : report.configCreated ? 'created' : 'ready'})\n`,
+      );
     });
 }

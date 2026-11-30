@@ -43,28 +43,23 @@ function isExistingDirectory(dirPath: string): boolean {
   }
 }
 
-/**
- * Resolves the package's built-in `templates/` directory via `import.meta.url`
- * so template loading works identically from Vitest TypeScript source (`src/prompts.ts`)
- * and compiled ESM build output (`dist/prompts.js`), regardless of `process.cwd()`.
- */
-export function resolveBuiltinTemplatesDir(): string {
+function resolveBuiltinAssetDir(dirName: 'templates' | 'skills', sentinelPosixRel: string): string {
   const moduleDir = path.dirname(fileURLToPath(import.meta.url));
   const candidates = [
-    path.resolve(moduleDir, '..', 'templates'),
-    path.resolve(moduleDir, '..', '..', 'templates'),
-    path.resolve(moduleDir, 'templates'),
+    path.resolve(moduleDir, '..', dirName),
+    path.resolve(moduleDir, '..', '..', dirName),
+    path.resolve(moduleDir, dirName),
   ];
+  const sentinelSegments = sentinelPosixRel.split('/');
 
   for (const candidate of candidates) {
     if (
       isExistingDirectory(candidate) &&
-      fs.existsSync(path.join(candidate, TEMPLATE_NAMES.design))
+      fs.existsSync(path.join(candidate, ...sentinelSegments))
     ) {
       return canonicalizePath(candidate);
     }
   }
-
   for (const candidate of candidates) {
     if (isExistingDirectory(candidate)) {
       return canonicalizePath(candidate);
@@ -72,41 +67,24 @@ export function resolveBuiltinTemplatesDir(): string {
   }
 
   throw new Error(
-    `Built-in templates directory not found relative to ${moduleDir}. Expected "templates/" alongside "src/" or "dist/".`,
+    `Built-in ${dirName} directory not found relative to ${moduleDir}. Expected "${dirName}/" alongside "src/" or "dist/".`,
   );
 }
 
 /**
+ * Resolves the package's built-in `templates/` directory via `import.meta.url`
+ * across both Vitest source (`src/prompts.ts`) and compiled ESM (`dist/prompts.js`).
+ */
+export function resolveBuiltinTemplatesDir(): string {
+  return resolveBuiltinAssetDir('templates', TEMPLATE_NAMES.design);
+}
+
+/**
  * Resolves the package's built-in `skills/` directory via `import.meta.url`
- * so skill loading works identically from Vitest TypeScript source (`src/prompts.ts`)
- * and compiled ESM build output (`dist/prompts.js`), without relying on `process.cwd()`.
+ * across both Vitest source (`src/prompts.ts`) and compiled ESM (`dist/prompts.js`), without `process.cwd()`.
  */
 export function resolveBuiltinSkillsDir(): string {
-  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    path.resolve(moduleDir, '..', 'skills'),
-    path.resolve(moduleDir, '..', '..', 'skills'),
-    path.resolve(moduleDir, 'skills'),
-  ];
-
-  for (const candidate of candidates) {
-    if (
-      isExistingDirectory(candidate) &&
-      fs.existsSync(path.join(candidate, ...SKILL_NAMES.saasFlow.split('/')))
-    ) {
-      return canonicalizePath(candidate);
-    }
-  }
-
-  for (const candidate of candidates) {
-    if (isExistingDirectory(candidate)) {
-      return canonicalizePath(candidate);
-    }
-  }
-
-  throw new Error(
-    `Built-in skills directory not found relative to ${moduleDir}. Expected "skills/" alongside "src/" or "dist/".`,
-  );
+  return resolveBuiltinAssetDir('skills', SKILL_NAMES.saasFlow);
 }
 
 
