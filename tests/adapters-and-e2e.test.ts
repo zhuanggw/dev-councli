@@ -1343,3 +1343,886 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
     ).toContain('[ACCESS_DENIED]');
   });
 });
+
+function captureCliStdout(fn: () => Promise<void>): Promise<{ stdout: string; error?: unknown }> {
+  const chunks: string[] = [];
+  const origWrite = process.stdout.write.bind(process.stdout);
+  process.stdout.write = ((chunk: string | Uint8Array): boolean => {
+    chunks.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+    return true;
+  }) as typeof process.stdout.write;
+
+  return fn()
+    .then(() => ({ stdout: chunks.join('') }))
+    .catch((error: unknown) => ({ stdout: chunks.join(''), error }))
+    .finally(() => {
+      process.stdout.write = origWrite;
+    });
+}
+
+describe('Milestone 4: 3-Repo (Vue + Python + Go) Core Workflow Commands End-to-End', () => {
+  let originalCwd: string;
+  let originalPath: string | undefined;
+  let tmpRoot: string;
+  let mockBinDir: string;
+  let multiRoot: string;
+  let feRepo: string;
+  let beRepo: string;
+  let goRepo: string;
+  let councilHome: string;
+  let invocationLogFile: string;
+
+  function buildScenarioMockAgyScript(): string {
+    return `
+      import fs from 'node:fs';
+
+      const args = process.argv.slice(2);
+      const modelIdx = args.indexOf('--model');
+      const model = modelIdx >= 0 ? (args[modelIdx + 1] ?? '') : '';
+      const promptPath = process.env.DEV_COUNCIL_PROMPT_FILE;
+      const promptText = promptPath && fs.existsSync(promptPath)
+        ? fs.readFileSync(promptPath, 'utf8')
+        : '';
+      const scenario = process.env.MOCK_COUNCIL_SCENARIO || 'happy';
+      const logFile = process.env.MOCK_COUNCIL_LOG;
+
+      const isNeon = model.includes('neon');
+      const isOpus = model.includes('opus');
+
+      if (logFile) {
+        fs.appendFileSync(
+          logFile,
+          JSON.stringify({
+            scenario,
+            model,
+            isNeon,
+            isOpus,
+            childEnv: process.env.DEV_COUNCIL_CHILD,
+            promptChars: promptText.length,
+            hasDeltaMarker: promptText.includes('--role delta'),
+            hasDeltaSectionNote: promptText.includes('改为实时强一致扣减'),
+            hasEnvSecret: promptText.includes('DO_NOT_LEAK_SECRET'),
+          }) + '\\n',
+          'utf8',
+        );
+      }
+
+      const emitAgy = (payloadObj) => {
+        const responseStr = typeof payloadObj === 'string'
+          ? payloadObj
+          : '\`\`\`json\\n' + JSON.stringify(payloadObj, null, 2) + '\\n\`\`\`';
+        process.stdout.write(JSON.stringify({
+          status: 'SUCCESS',
+          response: responseStr,
+          usage: { input_tokens: 800, output_tokens: 200, total_tokens: 1000 },
+        }) + '\\n');
+      };
+
+      // Checklist AI enrichment
+      if (promptText.includes('Stage 8 可执行验证清单补全指令')) {
+        emitAgy({
+          checklist_markdown: '# Stage 8 AI 补全验证清单\\n\\n- 已基于三仓变更生成真实 curl 与只读 SQL\\n- \`curl -X POST http://localhost:8000/api/v1/billing/seats\`\\n- \`SELECT tenant_id, seat_quota FROM tenant_quotas WHERE tenant_id = \\'t1\\';\`\\n',
+        });
+        process.exit(0);
+      }
+
+      // Stage 2: fatal_contradiction circuit breaker scenario
+      if (scenario === 'halt' && promptText.includes('Role: \`critic\`')) {
+        emitAgy({
+          verdict: 'halt',
+          summary: '检测到不可调和的租户计费模式矛盾，提前熔断。',
+          fatal_contradiction: true,
+          fatal_reason: 'decisions.md 明确要求按席位硬拦截，但 01-design-v1.md 设计为后付费无限透支。',
+          assumptions: [],
+          findings: [
+            {
+              severity: 'P0',
+              category: 'spec-alignment',
+              title: '计费拦截策略与 decisions.md 直接冲突',
+              repo: 'multi-repo',
+              description: '继续推进 Opus 终审会导致整套计费架构返工。',
+              suggestion: '先与用户确认硬拦截 vs 后付费透支。',
+            },
+          ],
+        });
+        process.exit(0);
+      }
+
+      // Stage 4: Delta incremental review
+      if (promptText.includes('Role: \`delta\`')) {
+        emitAgy({
+          verdict: 'approve',
+          summary: '30 秒增量复核通过：实时强一致扣减已同步覆盖 Go 事务锁与 Python 错误码映射。',
+          fatal_contradiction: false,
+          assumptions: [
+            {
+              id: 'A2',
+              impact: 'local',
+              question: '配额不足提示 Toast 停留时长',
+              defaultChoice: '5 秒',
+              rationale: '仅影响前端提示文案与时长',
+            },
+          ],
+          findings: [
+            {
+              severity: 'P1',
+              category: 'concurrency-idempotency',
+              title: 'Go 实时扣减需为 tenant_quotas 加行级锁 SELECT ... FOR UPDATE',
+              repo: 'go-billing',
+              file: 'internal/ledger.go',
+              description: '避免并发请求同时通过余额检查造成超发。',
+              suggestion: '在事务内加行锁并校验 Idempotency-Key。',
+            },
+          ],
+          final_design_markdown: '### 增量修订确认\\n已确认 Go 侧强一致行锁扣减与 Python 409 错误码契约对齐。',
+        });
+        process.exit(0);
+      }
+
+      // Stage 2: Critic normal review
+      if (promptText.includes('Role: \`critic\`')) {
+        emitAgy({
+          verdict: 'revise',
+          summary: isNeon
+            ? 'Critic 发现跨仓字段命名风险并给出安全默认假设。'
+            : 'Opus 并发审校补充了零停机迁移约束。',
+          fatal_contradiction: false,
+          assumptions: [
+            {
+              id: 'A1',
+              impact: 'architectural',
+              question: '超配额时同步强一致拦截还是异步队列补偿？',
+              defaultChoice: '同步强一致拦截（Go 事务扣减）',
+              rationale: '若改为异步队列，将改变表结构、Go RPC 契约与失败回滚语义',
+            },
+          ],
+          findings: [
+            {
+              severity: 'P1',
+              category: 'cross-repo-contract',
+              title: 'Vue 与 Python/Go 统一使用 seat_quota 字段',
+              repo: 'multi-repo',
+              description: '避免前端 camelCase 与后端 snake_case 错位导致 422。',
+              suggestion: '在 proto 与 OpenAPI 中锁定 snake_case 契约。',
+            },
+          ],
+        });
+        process.exit(0);
+      }
+
+      // Stage 4: Judge final convergence
+      if (promptText.includes('Role: \`judge\`')) {
+        emitAgy({
+          verdict: 'approve',
+          summary: '设计方案满足多租户隔离、零停机迁移与三仓契约要求，确认上方假设后可进入 Phase B。',
+          fatal_contradiction: false,
+          assumptions: [
+            {
+              id: 'A2',
+              impact: 'local',
+              question: '超限提示文案与 Toast 展示时长',
+              defaultChoice: '标准提示文案 + 5 秒自动关闭',
+              rationale: '仅影响 Vue 单处 UI 交互',
+            },
+            {
+              id: 'A1',
+              impact: 'architectural',
+              question: '配额超限后是否允许软超发并异步补扣？',
+              defaultChoice: '严格硬拦截（同步事务扣减）',
+              rationale: '推翻此项需联动修改 Go 计费状态机、表结构及跨仓错误码',
+            },
+          ],
+          findings: [],
+          implementation_notes: [
+            '严格按 DB Migration -> go-billing -> py-api -> web-console 顺序发布',
+            '所有查询必须绑定鉴权上下文中的 tenant_id',
+          ],
+          final_design_markdown: '### 最终锁定跨仓契约\\n- POST /api/v1/billing/seats 请求体使用 \`seat_quota\` (int)',
+        });
+        process.exit(0);
+      }
+
+      // Stage 6: Code Review
+      if (promptText.includes('Vue + Python + Go 多仓 SaaS 代码审计 Rubric')) {
+        if (scenario === 'opus-fails' && isOpus) {
+          process.stderr.write('Authentication failed: mock opus temporary outage\\n');
+          process.exit(1);
+        }
+
+        if (isNeon) {
+          emitAgy({
+            verdict: 'request-changes',
+            summary: 'Neon 发现跨仓契约冲突、缺少幂等键与前端双提交风险。',
+            findings: [
+              {
+                severity: 'P1',
+                category: 'tenant-isolation',
+                title: 'billing 路由查询未强制绑定 tenant_id 过滤',
+                repo: 'py-api',
+                file: 'app/routers/billing.py',
+                line: 14,
+                description: '直接按 quota_id 查询存在跨租户越权风险。',
+                suggestion: '在 WHERE 条件中追加 tenant_id = current_user.tenant_id。',
+              },
+              {
+                severity: 'P2',
+                category: 'logic-bug',
+                title: 'SeatQuota.vue 缺少提交防抖与 loading 锁',
+                repo: 'web-console',
+                file: 'src/SeatQuota.vue',
+                line: 6,
+                description: '双击按钮可能触发并发重复请求。',
+                suggestion: '提交期间禁用按钮并携带 Idempotency-Key。',
+              },
+              {
+                severity: 'P0',
+                category: 'cross-repo-contract',
+                cross_repo_contract: true,
+                title: 'Vue 传入 seatLimit 但 Python/Go 契约字段为 seat_quota',
+                repo: 'web-console',
+                file: 'src/SeatQuota.vue',
+                line: 8,
+                description: '跨仓字段名不一致将导致后端返回 422 Unprocessable Entity。',
+                suggestion: '将前端 payload 字段统一为 seat_quota。',
+              },
+            ],
+          });
+          process.exit(0);
+        }
+
+        // Opus confirms Neon's P1 (upgrades to P0!) & P2 (upgrades to P1!) and adds its own P0
+        emitAgy({
+          verdict: 'request-changes',
+          summary: 'Opus 确认了 Python 租户越权、Vue 防抖问题并补充 Go 账本锁检查。',
+          findings: [
+            {
+              severity: 'P1',
+              category: 'tenant-isolation',
+              title: 'billing 路由查询未强制绑定 tenant_id 过滤导致越权',
+              file: 'py-api/app/routers/billing.py',
+              line: 15,
+              description: '不同租户可枚举并读取他人席位配额。',
+              suggestion: '强制使用 JWT 上下文的 tenant_id 过滤。',
+            },
+            {
+              severity: 'P2',
+              category: 'logic-bug',
+              title: 'SeatQuota.vue 缺少提交防抖与 loading 锁',
+              repo: 'web-console',
+              file: 'src/SeatQuota.vue',
+              line: 7,
+              description: '快速连点会发起两次并发配额更新。',
+              suggestion: '增加 submitting 状态锁。',
+            },
+            {
+              severity: 'P0',
+              category: 'concurrency-idempotency',
+              title: 'Go ChargeSeats 扣减配额未在事务内校验幂等键',
+              repo: 'go-billing',
+              file: 'internal/ledger.go',
+              line: 8,
+              description: '网络重试会导致重复扣减。',
+              suggestion: '使用 Idempotency-Key 唯一约束防重。',
+            },
+          ],
+        });
+        process.exit(0);
+      }
+
+      emitAgy({ verdict: 'approve', summary: 'default ok', findings: [] });
+    `;
+  }
+
+  function create3RepoWorkspace(): void {
+    multiRoot = path.join(tmpRoot, 'saas-workspace');
+    feRepo = path.join(multiRoot, 'web-console');
+    beRepo = path.join(multiRoot, 'py-api');
+    goRepo = path.join(multiRoot, 'go-billing');
+
+    createCleanGitRepo(feRepo, {
+      'package.json': JSON.stringify({ name: 'web-console', dependencies: { vue: '^3.5.0' } }),
+      'src/SeatQuota.vue': '<template><div>Seat Quota</div></template>\n<script setup lang="ts">\nexport const limit = 10;\n</script>\n',
+    });
+    createCleanGitRepo(beRepo, {
+      'pyproject.toml': '[project]\nname = "py-api"\n',
+      'app/routers/billing.py': 'def get_quota(tenant_id: str) -> dict:\n    return {"tenant_id": tenant_id, "seat_quota": 10}\n',
+    });
+    createCleanGitRepo(goRepo, {
+      'go.mod': 'module example.com/gobilling\n\ngo 1.23\n',
+      'internal/ledger.go': 'package internal\n\nfunc ChargeSeats(seats int) int {\n\treturn seats\n}\n',
+      'proto/billing.proto': 'syntax = "proto3";\npackage billing;\nmessage QuotaReq { string tenant_id = 1; int32 seat_quota = 2; }\n',
+    });
+  }
+
+  function applyValidMultiRepoChanges(): void {
+    fs.writeFileSync(
+      path.join(feRepo, 'src/SeatQuota.vue'),
+      [
+        '<template>',
+        '  <section>',
+        '    <button @click="submitQuota">Update Quota</button>',
+        '  </section>',
+        '</template>',
+        '<script setup lang="ts">',
+        'export function submitQuota(seatLimit: number): { seatLimit: number } {',
+        '  return { seatLimit };',
+        '}',
+        '</script>',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    fs.mkdirSync(path.join(beRepo, 'alembic/versions'), { recursive: true });
+    fs.writeFileSync(
+      path.join(beRepo, 'alembic/versions/001_add_seat_quota.py'),
+      'def upgrade() -> None:\n    # ALTER TABLE tenant_quotas ADD COLUMN seat_quota INT DEFAULT 10\n    pass\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(beRepo, 'app/routers/billing.py'),
+      [
+        'def get_quota(quota_id: str) -> dict:',
+        '    # Missing tenant_id check intentionally for review detection',
+        '    return {"quota_id": quota_id, "seat_quota": 20}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    // Secret file must be strictly excluded from Context Pack & never reach models
+    fs.writeFileSync(path.join(beRepo, '.env'), 'STRIPE_SECRET=DO_NOT_LEAK_SECRET\n', 'utf8');
+
+    fs.writeFileSync(
+      path.join(goRepo, 'internal/ledger.go'),
+      [
+        'package internal',
+        '',
+        'func ChargeSeats(tenantID string, seatQuota int) int {',
+        '\tif tenantID == "" {',
+        '\t\treturn 0',
+        '\t}',
+        '\treturn seatQuota',
+        '}',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(goRepo, 'proto/billing.proto'),
+      'syntax = "proto3";\npackage billing;\nmessage QuotaReq { string tenant_id = 1; int32 seat_quota = 2; string idempotency_key = 3; }\n',
+      'utf8',
+    );
+  }
+
+  beforeEach(() => {
+    originalCwd = process.cwd();
+    originalPath = process.env.PATH;
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'dev-council-m4-'));
+    mockBinDir = path.join(tmpRoot, 'mock-bin');
+    councilHome = path.join(tmpRoot, '.dev-council');
+    invocationLogFile = path.join(tmpRoot, 'mock-invocations.jsonl');
+
+    create3RepoWorkspace();
+    installMockCliShim(mockBinDir, 'agy', buildScenarioMockAgyScript());
+
+    process.env.DEV_COUNCIL_HOME = councilHome;
+    process.env.PATH = `${mockBinDir}${path.delimiter}${originalPath ?? ''}`;
+    process.env.MOCK_COUNCIL_LOG = invocationLogFile;
+    process.env.MOCK_COUNCIL_SCENARIO = 'happy';
+    process.chdir(multiRoot);
+  });
+
+  afterEach(() => {
+    cleanupAllChildProcesses('SIGKILL');
+    process.chdir(originalCwd);
+    if (originalPath === undefined) {
+      delete process.env.PATH;
+    } else {
+      process.env.PATH = originalPath;
+    }
+    delete process.env.DEV_COUNCIL_HOME;
+    delete process.env.MOCK_COUNCIL_LOG;
+    delete process.env.MOCK_COUNCIL_SCENARIO;
+    delete process.env[DEV_COUNCIL_CHILD_ENV];
+    process.exitCode = 0;
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it('runs full 3-repo happy-path lifecycle (start -> critic -> judge -> review-code -> offline & AI checklist -> status) with clean git status', async () => {
+    // 1. council start
+    const startRes = await captureCliStdout(() =>
+      runCli([
+        'node',
+        'council',
+        'start',
+        'billing-seats',
+        '--title',
+        '多租户席位配额',
+        '--description',
+        '实现 Vue + Python + Go 三仓席位配额管控',
+        '--decisions',
+        '- 决策 1：采用同步硬拦截，禁止透支席位',
+        '--json',
+      ]),
+    );
+    expect(startRes.error).toBeUndefined();
+    const startJson = JSON.parse(startRes.stdout) as {
+      task: { id: string; stage: string; repos: unknown[] };
+      designCreated: boolean;
+      decisionsPath: string;
+    };
+    expect(startJson.task.id).toBe('billing-seats');
+    expect(startJson.task.stage).toBe('design-v1');
+    expect(startJson.task.repos).toHaveLength(3);
+    expect(startJson.designCreated).toBe(true);
+    expect(fs.existsSync(startJson.decisionsPath)).toBe(true);
+
+    // All 3 repos must remain 100% git-clean (.dev-flow excluded via .git/info/exclude)
+    expect(runGit(feRepo, ['status', '--porcelain'])).toBe('');
+    expect(runGit(beRepo, ['status', '--porcelain'])).toBe('');
+    expect(runGit(goRepo, ['status', '--porcelain'])).toBe('');
+
+    // 2. council review-design --role critic
+    const criticRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-design', 'billing-seats', '--role', 'critic', '--json']),
+    );
+    expect(criticRes.error).toBeUndefined();
+    const criticJson = JSON.parse(criticRes.stdout) as {
+      stage: string;
+      halted: boolean;
+      outputPath: string;
+    };
+    expect(criticJson.stage).toBe('design-critic');
+    expect(criticJson.halted).toBe(false);
+    expect(fs.existsSync(criticJson.outputPath)).toBe(true);
+
+    // 3. council review-design --role judge (pins [架构联动] + --role delta command above [局部改动])
+    const judgeRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-design', 'billing-seats', '--role', 'judge', '--json']),
+    );
+    expect(judgeRes.error).toBeUndefined();
+    const judgeJson = JSON.parse(judgeRes.stdout) as {
+      stage: string;
+      halted: boolean;
+      outputPath: string;
+      architecturalAssumptionsCount: number;
+      localAssumptionsCount: number;
+    };
+    expect(judgeJson.stage).toBe('design-final');
+    expect(judgeJson.halted).toBe(false);
+    expect(judgeJson.architecturalAssumptionsCount).toBe(1);
+    expect(judgeJson.localAssumptionsCount).toBe(1);
+
+    const finalDesignMd = fs.readFileSync(judgeJson.outputPath, 'utf8');
+    const archHeadingIdx = finalDesignMd.indexOf('### `[架构联动]`');
+    const deltaHintIdx = finalDesignMd.indexOf('council review-design billing-seats --role delta');
+    const localHeadingIdx = finalDesignMd.indexOf('### `[局部改动]`');
+    expect(archHeadingIdx).toBeGreaterThan(-1);
+    expect(deltaHintIdx).toBeGreaterThan(archHeadingIdx);
+    expect(localHeadingIdx).toBeGreaterThan(deltaHintIdx);
+    expect(finalDesignMd).toContain('/saas-flow impl billing-seats');
+
+    // 4. Phase B changes across Vue + Python + Go (+ .env secret which must be hard-excluded)
+    applyValidMultiRepoChanges();
+
+    // 5. council review-code (fast gates -> Smart Context Pack -> dual-model parallel consensus)
+    const codeRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-code', 'billing-seats', '--json']),
+    );
+    expect(codeRes.error).toBeUndefined();
+    const codeJson = JSON.parse(codeRes.stdout) as {
+      outputPath: string;
+      cacheDir: string;
+      gates: { passed: boolean };
+      contextStats: { excludedSensitive: number; highRiskFiles: number };
+      review: {
+        models: string[];
+        stats: { crossRepoP0: number; consensusUpgraded: number };
+        findings: Array<{
+          severity: string;
+          originalSeverity?: string;
+          isCrossRepoContract: boolean;
+          consensusUpgraded: boolean;
+        }>;
+      };
+    };
+    expect(codeJson.gates.passed).toBe(true);
+    expect(codeJson.contextStats.excludedSensitive).toBe(1);
+    expect(codeJson.contextStats.highRiskFiles).toBeGreaterThanOrEqual(2);
+    expect(codeJson.review.models).toEqual(['agy-neon', 'agy-opus']);
+    expect(codeJson.review.stats.crossRepoP0).toBe(1);
+    expect(codeJson.review.stats.consensusUpgraded).toBe(2);
+    // [P0 跨仓契约冲突] MUST be index 0
+    expect(codeJson.review.findings[0]!.isCrossRepoContract).toBe(true);
+    expect(codeJson.review.findings[0]!.severity).toBe('P0');
+    // Both model caches written under .dev-flow/billing-seats/.code-review-runs/
+    expect(fs.existsSync(path.join(codeJson.cacheDir, 'agy-neon.json'))).toBe(true);
+    expect(fs.existsSync(path.join(codeJson.cacheDir, 'agy-opus.json'))).toBe(true);
+
+    const codeReviewMd = fs.readFileSync(codeJson.outputPath, 'utf8');
+    expect(codeReviewMd).toContain('## 🚨 绝对置顶：[P0 跨仓契约冲突]');
+    expect(codeReviewMd).toContain('共识升级 P1→P0 (2 模型)');
+    expect(codeReviewMd).toContain('共识升级 P2→P1 (2 模型)');
+
+    // Verify `.env` secret NEVER leaked into any mock CLI prompt
+    const logLinesBeforeChecklist = fs
+      .readFileSync(invocationLogFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { hasEnvSecret: boolean; childEnv: string });
+    expect(logLinesBeforeChecklist.every((r) => r.hasEnvSecret === false)).toBe(true);
+    expect(logLinesBeforeChecklist.every((r) => r.childEnv === '1')).toBe(true);
+
+    // 6. council checklist (default offline skeleton: 0 additional model invocations!)
+    const callsBeforeOfflineChecklist = logLinesBeforeChecklist.length;
+    const offlineChecklistRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'checklist', 'billing-seats', '--json']),
+    );
+    expect(offlineChecklistRes.error).toBeUndefined();
+    const offlineChecklistJson = JSON.parse(offlineChecklistRes.stdout) as {
+      mode: string;
+      stage: string;
+      outputPath: string;
+      deployOrder: string[];
+      highRiskFiles: Array<{ path: string }>;
+    };
+    expect(offlineChecklistJson.mode).toBe('offline');
+    expect(offlineChecklistJson.stage).toBe('verified');
+    expect(offlineChecklistJson.deployOrder.join(' -> ')).toMatch(/数据库迁移.*Go.*Python.*Vue/);
+    expect(offlineChecklistJson.highRiskFiles.length).toBeGreaterThanOrEqual(2);
+    const callsAfterOfflineChecklist = fs
+      .readFileSync(invocationLogFile, 'utf8')
+      .trim()
+      .split('\n').length;
+    expect(callsAfterOfflineChecklist).toBe(callsBeforeOfflineChecklist);
+
+    // 7. council checklist --ai --model agy-neon
+    const aiChecklistRes = await captureCliStdout(() =>
+      runCli([
+        'node',
+        'council',
+        'checklist',
+        'billing-seats',
+        '--ai',
+        '--model',
+        'agy-neon',
+        '--json',
+      ]),
+    );
+    expect(aiChecklistRes.error).toBeUndefined();
+    const aiChecklistJson = JSON.parse(aiChecklistRes.stdout) as {
+      mode: string;
+      modelId: string;
+      outputPath: string;
+    };
+    expect(aiChecklistJson.mode).toBe('ai');
+    expect(aiChecklistJson.modelId).toBe('agy-neon');
+    expect(fs.readFileSync(aiChecklistJson.outputPath, 'utf8')).toContain('AI 补全验证清单');
+
+    // 8. council status (list + single task)
+    const statusListRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'status', '--json']),
+    );
+    expect(statusListRes.error).toBeUndefined();
+    const statusList = JSON.parse(statusListRes.stdout) as { tasks: Array<{ id: string }> };
+    expect(statusList.tasks.map((t) => t.id)).toContain('billing-seats');
+
+    const statusOneRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'status', 'billing-seats', '--json']),
+    );
+    expect(statusOneRes.error).toBeUndefined();
+    const statusOne = JSON.parse(statusOneRes.stdout) as {
+      stage: string;
+      halted: boolean;
+      artifactsPresentCount: number;
+      cachedCodeReviewModels: string[];
+      architecturalAssumptionsCount: number;
+    };
+    expect(statusOne.stage).toBe('verified');
+    expect(statusOne.halted).toBe(false);
+    expect(statusOne.artifactsPresentCount).toBeGreaterThanOrEqual(5);
+    expect(statusOne.cachedCodeReviewModels).toEqual(['agy-neon', 'agy-opus']);
+    expect(statusOne.architecturalAssumptionsCount).toBe(1);
+
+    // No `.dev-flow` pollution in any repo's git status
+    for (const repo of [feRepo, beRepo, goRepo]) {
+      expect(runGit(repo, ['status', '--porcelain'])).not.toContain('.dev-flow');
+    }
+  });
+
+  it('halts on Stage 2 fatal_contradiction (exit 0 default, halted: true, --fail-on-halt exit 2, blocks judge until critic clears)', async () => {
+    await captureCliStdout(() => runCli(['node', 'council', 'start', 'halt-flow', '--json']));
+
+    process.env.MOCK_COUNCIL_SCENARIO = 'halt';
+
+    // Default exit 0 with explicit `halted: true` and `stage: "design-halt"`
+    const haltRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-design', 'halt-flow', '--role', 'critic', '--json']),
+    );
+    expect(haltRes.error).toBeUndefined();
+    const haltJson = JSON.parse(haltRes.stdout) as {
+      stage: string;
+      halted: boolean;
+      fatalContradiction: boolean;
+      fatalReason: string;
+      outputPath: string;
+    };
+    expect(haltJson.stage).toBe('design-halt');
+    expect(haltJson.halted).toBe(true);
+    expect(haltJson.fatalContradiction).toBe(true);
+    expect(haltJson.fatalReason).toContain('后付费无限透支');
+    expect(fs.readFileSync(haltJson.outputPath, 'utf8')).toContain('DESIGN HALT');
+
+    // `--fail-on-halt` emits JSON `halted: true` AND exits non-zero (exitCode = 2)
+    const failOnHaltRes = await captureCliStdout(() =>
+      runCli([
+        'node',
+        'council',
+        'review-design',
+        'halt-flow',
+        '--role',
+        'critic',
+        '--fail-on-halt',
+        '--json',
+      ]),
+    );
+    expect(failOnHaltRes.error).toBeInstanceOf(Error);
+    expect((failOnHaltRes.error as { exitCode?: number }).exitCode).toBe(2);
+    expect(JSON.parse(failOnHaltRes.stdout).halted).toBe(true);
+
+    // Direct `judge` is BLOCKED by default while halted (zero Opus calls!)
+    const callsBeforeBlockedJudge = fs.readFileSync(invocationLogFile, 'utf8').trim().split('\n').length;
+    const blockedJudgeRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-design', 'halt-flow', '--role', 'judge']),
+    );
+    expect(blockedJudgeRes.error).toBeInstanceOf(Error);
+    expect((blockedJudgeRes.error as Error).message).toMatch(/design-halt|fatal_contradiction/);
+    const callsAfterBlockedJudge = fs.readFileSync(invocationLogFile, 'utf8').trim().split('\n').length;
+    expect(callsAfterBlockedJudge).toBe(callsBeforeBlockedJudge);
+
+    // `council status halt-flow --json` reports halt state accurately
+    const statusHalted = await captureCliStdout(() =>
+      runCli(['node', 'council', 'status', 'halt-flow', '--json']),
+    );
+    const parsedStatus = JSON.parse(statusHalted.stdout) as { halted: boolean; stage: string };
+    expect(parsedStatus.halted).toBe(true);
+    expect(parsedStatus.stage).toBe('design-halt');
+
+    // Resolve contradiction and re-run critic -> clears halt and unlocks judge
+    process.env.MOCK_COUNCIL_SCENARIO = 'happy';
+    const clearedCriticRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-design', 'halt-flow', '--role', 'critic', '--json']),
+    );
+    expect(clearedCriticRes.error).toBeUndefined();
+    expect(JSON.parse(clearedCriticRes.stdout).halted).toBe(false);
+    expect(JSON.parse(clearedCriticRes.stdout).stage).toBe('design-critic');
+
+    const unlockedJudgeRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-design', 'halt-flow', '--role', 'judge', '--json']),
+    );
+    expect(unlockedJudgeRes.error).toBeUndefined();
+    expect(JSON.parse(unlockedJudgeRes.stdout).stage).toBe('design-final');
+  });
+
+  it('supports [架构联动] --role delta incremental re-review and --parallel design review', async () => {
+    await captureCliStdout(() => runCli(['node', 'council', 'start', 'delta-flow', '--json']));
+
+    // Run parallel design critic (runs agy-neon + agy-opus concurrently)
+    const parallelCriticRes = await captureCliStdout(() =>
+      runCli([
+        'node',
+        'council',
+        'review-design',
+        'delta-flow',
+        '--role',
+        'critic',
+        '--parallel',
+        '--json',
+      ]),
+    );
+    expect(parallelCriticRes.error).toBeUndefined();
+    const parallelJson = JSON.parse(parallelCriticRes.stdout) as { models: string[]; stage: string };
+    expect(parallelJson.models).toEqual(['agy-neon', 'agy-opus']);
+    expect(parallelJson.stage).toBe('design-critic');
+
+    // Run judge to produce 04-design-final.md with top-pinned [架构联动] assumption
+    const judgeRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-design', 'delta-flow', '--role', 'judge', '--json']),
+    );
+    expect(judgeRes.error).toBeUndefined();
+
+    // User overrides [架构联动] assumption -> execute 30s incremental `--role delta`
+    const deltaRes = await captureCliStdout(() =>
+      runCli([
+        'node',
+        'council',
+        'review-design',
+        'delta-flow',
+        '--role',
+        'delta',
+        '--section',
+        '用户推翻 A1 改为实时强一致扣减',
+        '--json',
+      ]),
+    );
+    expect(deltaRes.error).toBeUndefined();
+    const deltaJson = JSON.parse(deltaRes.stdout) as {
+      stage: string;
+      outputPath: string;
+      findings: Array<{ title: string }>;
+    };
+    expect(deltaJson.stage).toBe('design-delta');
+    expect(path.basename(deltaJson.outputPath)).toBe('04-design-delta.md');
+    expect(deltaJson.findings[0]!.title).toContain('SELECT ... FOR UPDATE');
+    expect(fs.readFileSync(deltaJson.outputPath, 'utf8')).toContain('增量修订确认');
+
+    // Confirm delta prompt passed both delta marker and user's `--section` note to Opus
+    const logs = fs
+      .readFileSync(invocationLogFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { isOpus: boolean; hasDeltaMarker: boolean; hasDeltaSectionNote: boolean });
+    const lastLog = logs[logs.length - 1]!;
+    expect(lastLog.isOpus).toBe(true);
+    expect(lastLog.hasDeltaMarker).toBe(true);
+    expect(lastLog.hasDeltaSectionNote).toBe(true);
+  });
+
+  it('blocks review-code on fast-gate failure by default, preserves healthy peer cache on single-model failure, auto-merges consensus on --only retry, and respects --no-merge-cache', async () => {
+    await captureCliStdout(() => runCli(['node', 'council', 'start', 'cache-merge', '--json']));
+
+    // 1. Introduce a broken Vue SFC -> fast-gates MUST block review-code before calling any model!
+    fs.writeFileSync(
+      path.join(feRepo, 'src/SeatQuota.vue'),
+      '<template><div><span>Broken</template>\n',
+      'utf8',
+    );
+
+    const blockedRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-code', 'cache-merge', '--json']),
+    );
+    expect(blockedRes.error).toBeInstanceOf(Error);
+    expect((blockedRes.error as Error).message).toMatch(/Fast gates failed/);
+    expect(JSON.parse(blockedRes.stdout).blockedByGates).toBe(true);
+    expect(fs.existsSync(invocationLogFile)).toBe(false);
+
+    // `--continue-on-gate-fail` bypasses gate blocking and invokes reviewers
+    const continueRes = await captureCliStdout(() =>
+      runCli([
+        'node',
+        'council',
+        'review-code',
+        'cache-merge',
+        '--continue-on-gate-fail',
+        '--only',
+        'agy-neon',
+        '--no-merge-cache',
+        '--json',
+      ]),
+    );
+    expect(continueRes.error).toBeUndefined();
+    expect(JSON.parse(continueRes.stdout).gates.passed).toBe(false);
+
+    // 2. Apply valid 3-repo changes and simulate `agy-opus` failing while `agy-neon` succeeds
+    applyValidMultiRepoChanges();
+    process.env.MOCK_COUNCIL_SCENARIO = 'opus-fails';
+
+    const partialRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-code', 'cache-merge', '--json']),
+    );
+    expect(partialRes.error).toBeUndefined();
+    const partialJson = JSON.parse(partialRes.stdout) as {
+      outputPath: string;
+      cacheDir: string;
+      modelsExecuted: string[];
+      failedModels: Array<{ modelId: string; retryFlag: string }>;
+      retryHints: string[];
+      review: {
+        models: string[];
+        stats: { consensusUpgraded: number; crossRepoP0: number };
+        findings: Array<{ severity: string; file?: string }>;
+      };
+    };
+
+    expect(partialJson.modelsExecuted).toEqual(['agy-neon']);
+    expect(partialJson.failedModels).toHaveLength(1);
+    expect(partialJson.failedModels[0]!.modelId).toBe('agy-opus');
+    expect(partialJson.failedModels[0]!.retryFlag).toBe('--only agy-opus');
+    expect(partialJson.retryHints[0]).toContain('--only agy-opus');
+    expect(partialJson.review.models).toEqual(['agy-neon']);
+    expect(partialJson.review.stats.consensusUpgraded).toBe(0);
+    // Healthy peer cached; failed model NOT cached
+    expect(fs.existsSync(path.join(partialJson.cacheDir, 'agy-neon.json'))).toBe(true);
+    expect(fs.existsSync(path.join(partialJson.cacheDir, 'agy-opus.json'))).toBe(false);
+
+    // 3. `agy-opus` recovers -> run `--only agy-opus` -> executes ONLY Opus and auto-merges cached Neon!
+    process.env.MOCK_COUNCIL_SCENARIO = 'happy';
+    const logsBeforeOnly = fs.readFileSync(invocationLogFile, 'utf8').trim().split('\n').length;
+
+    const retryMergeRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-code', 'cache-merge', '--only', 'agy-opus', '--json']),
+    );
+    expect(retryMergeRes.error).toBeUndefined();
+    const retryMergeJson = JSON.parse(retryMergeRes.stdout) as {
+      outputPath: string;
+      modelsExecuted: string[];
+      mergedFromCacheModels: string[];
+      review: {
+        models: string[];
+        stats: { crossRepoP0: number; consensusUpgraded: number };
+        findings: Array<{
+          severity: string;
+          originalSeverity?: string;
+          isCrossRepoContract: boolean;
+          consensusUpgraded: boolean;
+          file?: string;
+        }>;
+      };
+    };
+
+    const logsAfterOnly = fs.readFileSync(invocationLogFile, 'utf8').trim().split('\n').length;
+    expect(logsAfterOnly - logsBeforeOnly).toBe(1); // Only Opus was spawned!
+    expect(retryMergeJson.modelsExecuted).toEqual(['agy-opus']);
+    expect(retryMergeJson.mergedFromCacheModels).toEqual(['agy-neon']);
+    expect(retryMergeJson.review.models).toEqual(['agy-neon', 'agy-opus']);
+    expect(retryMergeJson.review.stats.crossRepoP0).toBe(1);
+    expect(retryMergeJson.review.stats.consensusUpgraded).toBe(2);
+    expect(retryMergeJson.review.findings[0]!.isCrossRepoContract).toBe(true);
+    expect(retryMergeJson.review.findings[0]!.severity).toBe('P0');
+
+    const billingFinding = retryMergeJson.review.findings.find((f) =>
+      f.file?.includes('billing.py'),
+    );
+    expect(billingFinding!.severity).toBe('P0');
+    expect(billingFinding!.originalSeverity).toBe('P1');
+    expect(billingFinding!.consensusUpgraded).toBe(true);
+
+    const mergedMd = fs.readFileSync(retryMergeJson.outputPath, 'utf8');
+    expect(mergedMd).toContain('Peer Cache Merged');
+    expect(mergedMd).toContain('`agy-neon`');
+    expect(mergedMd).toContain('## 🚨 绝对置顶：[P0 跨仓契约冲突]');
+
+    // 4. `--no-merge-cache` disables peer merging and outputs ONLY agy-opus findings
+    const noMergeRes = await captureCliStdout(() =>
+      runCli([
+        'node',
+        'council',
+        'review-code',
+        'cache-merge',
+        '--only',
+        'agy-opus',
+        '--no-merge-cache',
+        '--json',
+      ]),
+    );
+    expect(noMergeRes.error).toBeUndefined();
+    const noMergeJson = JSON.parse(noMergeRes.stdout) as {
+      mergedFromCacheModels: string[];
+      review: { models: string[]; stats: { consensusUpgraded: number } };
+    };
+    expect(noMergeJson.mergedFromCacheModels).toEqual([]);
+    expect(noMergeJson.review.models).toEqual(['agy-opus']);
+    expect(noMergeJson.review.stats.consensusUpgraded).toBe(0);
+  });
+});
+

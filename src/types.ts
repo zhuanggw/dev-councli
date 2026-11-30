@@ -491,3 +491,151 @@ export interface ParallelInvokeReport {
   durationMs: number;
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 4: Templates, Review Parser, Consensus Merging & Workflow Commands
+// ---------------------------------------------------------------------------
+
+export type DesignReviewRole = 'critic' | 'judge' | 'delta';
+
+export type ReviewSeverity = 'P0' | 'P1' | 'P2';
+
+export type ReviewCategory =
+  | 'cross-repo-contract'
+  | 'tenant-isolation'
+  | 'db-migration'
+  | 'auth-rbac'
+  | 'concurrency-idempotency'
+  | 'over-engineering'
+  | 'logic-bug'
+  | 'spec-alignment'
+  | 'performance'
+  | 'security'
+  | 'other';
+
+export type DesignVerdict = 'approve' | 'revise' | 'halt' | 'unknown';
+
+export type CodeReviewVerdict = 'approve' | 'request-changes' | 'comment' | 'unknown';
+
+export type JsonExtractStrategy = 'direct' | 'code-fence' | 'balanced-scan' | 'fallback';
+
+export interface JsonExtractResult {
+  ok: boolean;
+  strategy: JsonExtractStrategy;
+  data: Record<string, unknown> | null;
+  rawText: string;
+  error?: string;
+}
+
+export interface ReviewFinding {
+  id: string;
+  severity: ReviewSeverity;
+  originalSeverity?: ReviewSeverity;
+  category: ReviewCategory;
+  isCrossRepoContract: boolean;
+  title: string;
+  description: string;
+  suggestion?: string;
+  repo?: string;
+  file?: string;
+  line?: number;
+  models: string[];
+  consensusUpgraded: boolean;
+  consensusCount: number;
+}
+
+export interface ParsedDesignReview {
+  modelId: string;
+  role: DesignReviewRole;
+  verdict: DesignVerdict;
+  summary: string;
+  fatalContradiction: boolean;
+  fatalReason?: string;
+  assumptions: TaskAssumption[];
+  findings: ReviewFinding[];
+  implementationNotes: string[];
+  finalDesignMarkdown?: string;
+  extractStrategy: JsonExtractStrategy;
+  parseFallback: boolean;
+  rawOutput: string;
+  warnings: string[];
+}
+
+export interface MergedDesignReview {
+  role: DesignReviewRole;
+  verdict: DesignVerdict;
+  summary: string;
+  fatalContradiction: boolean;
+  fatalReason?: string;
+  assumptions: TaskAssumption[];
+  findings: ReviewFinding[];
+  implementationNotes: string[];
+  finalDesignMarkdown?: string;
+  models: string[];
+  fallbackModels: string[];
+  rawFallbacks: Array<{ modelId: string; rawOutput: string }>;
+  warnings: string[];
+}
+
+export interface ParsedCodeReview {
+  modelId: string;
+  verdict: CodeReviewVerdict;
+  summary: string;
+  findings: ReviewFinding[];
+  extractStrategy: JsonExtractStrategy;
+  parseFallback: boolean;
+  rawOutput: string;
+  warnings: string[];
+}
+
+export interface MergedCodeReview {
+  verdict: CodeReviewVerdict;
+  summary: string;
+  findings: ReviewFinding[];
+  models: string[];
+  fallbackModels: string[];
+  rawFallbacks: Array<{ modelId: string; rawOutput: string }>;
+  warnings: string[];
+  stats: {
+    total: number;
+    crossRepoP0: number;
+    p0: number;
+    p1: number;
+    p2: number;
+    consensusUpgraded: number;
+    consensusConfirmed: number;
+  };
+}
+
+export interface CachedCodeReviewRun {
+  version: 1;
+  taskId: string;
+  modelId: string;
+  adapter: AdapterKind;
+  model: string;
+  baseRef?: string;
+  contextFingerprint: string;
+  createdAt: string;
+  durationMs: number;
+  attempts: number;
+  dirtyWriteDetected: boolean;
+  warnings: string[];
+  parsed: ParsedCodeReview;
+}
+
+export interface TemplateLoadResult {
+  name: string;
+  content: string;
+  source: 'user-override' | 'builtin';
+  filePath: string;
+}
+
+export class CliExitError extends Error {
+  readonly exitCode: number;
+
+  constructor(message: string, exitCode = 1) {
+    super(message);
+    this.name = 'CliExitError';
+    this.exitCode = exitCode;
+  }
+}
+

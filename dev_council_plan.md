@@ -141,8 +141,8 @@ dev-council/
 - **验收标准**：Mock CLI 测试覆盖 4 大 CLI 参数与 JSON 解包、`DEV_COUNCIL_CHILD=1` 注入、脏写告警、单模型失败保留同伴结果并生成 `--only` 重试提示。
 
 ### Milestone 4：核心工作流命令、业务假设分级与 SaaS 模板集
-- [ ] 编写 `templates/`（设计模板、验证清单模板、Vue+Python+Go 三套 SaaS Rubric）与 `review-parser.ts`（共识升级去重、`[P0 跨仓契约冲突]` 置顶、`fatal_contradiction` 熔断、`[局部改动]`/`[架构联动]` 假设置顶渲染）
-- [ ] 实现 `council start`、`review-design`（`critic` / `judge` / `delta` / `--parallel`）、`review-code`、`checklist`、`status`
+- [x] 编写 `templates/`（设计模板、验证清单模板、Vue+Python+Go 三套 SaaS Rubric）与 `review-parser.ts`（共识升级去重、`[P0 跨仓契约冲突]` 置顶、`fatal_contradiction` 熔断、`[局部改动]`/`[架构联动]` 假设置顶渲染）
+- [x] 实现 `council start`、`review-design`（`critic` / `judge` / `delta` / `--parallel`）、`review-code`、`checklist`、`status`
 - **验收标准**：三仓端到端集成测试跑通正常流、致命矛盾熔断流、`[架构联动]` 增量复核流与双模型共识合并流。
 
 ### Milestone 5：跨 5 工具一键装配、环境体检与真实 SaaS 实战验收

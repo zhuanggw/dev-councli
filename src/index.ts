@@ -3,10 +3,16 @@ import { realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { Command } from 'commander';
 import { assertNotRecursiveChild } from './adapters/index.js';
+import { registerChecklistCommand } from './commands/checklist.js';
 import { registerInitCommand } from './commands/init.js';
 import { registerLinkCommands } from './commands/link.js';
 import { registerModelCommands } from './commands/model.js';
+import { registerReviewCodeCommand } from './commands/review-code.js';
+import { registerReviewDesignCommand } from './commands/review-design.js';
+import { registerStartCommand } from './commands/start.js';
+import { registerStatusCommand } from './commands/status.js';
 import { installGlobalSignalHandlers } from './process-cleanup.js';
+import { CliExitError } from './types.js';
 
 export const COUNCIL_VERSION = '0.1.0';
 
@@ -23,6 +29,11 @@ export function createProgram(): Command {
   registerInitCommand(program);
   registerModelCommands(program);
   registerLinkCommands(program);
+  registerStartCommand(program);
+  registerReviewDesignCommand(program);
+  registerReviewCodeCommand(program);
+  registerChecklistCommand(program);
+  registerStatusCommand(program);
 
   return program;
 }
@@ -50,6 +61,6 @@ if (isExecutedDirectly()) {
   runCli(process.argv).catch((err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
     process.stderr.write(`Error: ${message}\n`);
-    process.exitCode = 1;
+    process.exitCode = err instanceof CliExitError ? err.exitCode : 1;
   });
 }

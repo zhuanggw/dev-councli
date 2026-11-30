@@ -126,7 +126,7 @@ export function updateTask(
   patch: {
     stage?: TaskStage;
     fatalContradiction?: boolean;
-    fatalReason?: string;
+    fatalReason?: string | null;
     assumptions?: TaskAssumption[];
     artifacts?: Record<string, string>;
     title?: string;
@@ -146,7 +146,6 @@ export function updateTask(
     ...(patch.fatalContradiction !== undefined
       ? { fatalContradiction: patch.fatalContradiction }
       : {}),
-    ...(patch.fatalReason !== undefined ? { fatalReason: patch.fatalReason } : {}),
     ...(patch.assumptions !== undefined ? { assumptions: patch.assumptions } : {}),
     artifacts: {
       ...existing.artifacts,
@@ -154,6 +153,12 @@ export function updateTask(
     },
     updatedAt: new Date().toISOString(),
   };
+
+  if (patch.fatalReason === null) {
+    delete updated.fatalReason;
+  } else if (patch.fatalReason !== undefined) {
+    updated.fatalReason = patch.fatalReason;
+  }
 
   saveTask(workspaceRoot, updated);
   return updated;
@@ -177,6 +182,37 @@ export function getTaskArtifactPath(
     throw new Error(`Invalid artifact filename "${artifactFilename}".`);
   }
   return path.join(getTaskDir(workspaceRoot, taskId), trimmedArtifact);
+}
+
+export function readTaskArtifact(
+  workspaceRoot: string,
+  rawTaskName: string,
+  artifactFilename: string,
+): string | null {
+  const filePath = getTaskArtifactPath(workspaceRoot, rawTaskName, artifactFilename);
+  if (!fs.existsSync(filePath)) {
+    return null;
+  }
+  return fs.readFileSync(filePath, 'utf8');
+}
+
+export function writeTaskArtifact(
+  workspaceRoot: string,
+  rawTaskName: string,
+  artifactFilename: string,
+  markdownContent: string,
+): string {
+  const filePath = getTaskArtifactPath(workspaceRoot, rawTaskName, artifactFilename);
+  atomicWriteFileSync(
+    filePath,
+    markdownContent.endsWith('\n') ? markdownContent : `${markdownContent}\n`,
+  );
+  return filePath;
+}
+
+export function getCodeReviewRunsDir(workspaceRoot: string, rawTaskName: string): string {
+  const taskId = sanitizeTaskId(rawTaskName);
+  return path.join(getTaskDir(workspaceRoot, taskId), '.code-review-runs');
 }
 
 /**
