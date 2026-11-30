@@ -22,10 +22,18 @@ export const TEMPLATE_NAMES = {
   designCriticRubric: 'rubrics/saas-design-critic.md',
   designJudgeRubric: 'rubrics/saas-design-judge.md',
   codeReviewRubric: 'rubrics/saas-code-review.md',
+  councilReviewerAgent: 'agents/council-reviewer.md',
 } as const;
 
 export type BuiltinTemplateKey = keyof typeof TEMPLATE_NAMES;
 export type BuiltinTemplatePath = (typeof TEMPLATE_NAMES)[BuiltinTemplateKey];
+
+export const SKILL_NAMES = {
+  saasFlow: 'saas-flow/SKILL.md',
+} as const;
+
+export type BuiltinSkillKey = keyof typeof SKILL_NAMES;
+export type BuiltinSkillPath = (typeof SKILL_NAMES)[BuiltinSkillKey];
 
 function isExistingDirectory(dirPath: string): boolean {
   try {
@@ -67,6 +75,40 @@ export function resolveBuiltinTemplatesDir(): string {
     `Built-in templates directory not found relative to ${moduleDir}. Expected "templates/" alongside "src/" or "dist/".`,
   );
 }
+
+/**
+ * Resolves the package's built-in `skills/` directory via `import.meta.url`
+ * so skill loading works identically from Vitest TypeScript source (`src/prompts.ts`)
+ * and compiled ESM build output (`dist/prompts.js`), without relying on `process.cwd()`.
+ */
+export function resolveBuiltinSkillsDir(): string {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    path.resolve(moduleDir, '..', 'skills'),
+    path.resolve(moduleDir, '..', '..', 'skills'),
+    path.resolve(moduleDir, 'skills'),
+  ];
+
+  for (const candidate of candidates) {
+    if (
+      isExistingDirectory(candidate) &&
+      fs.existsSync(path.join(candidate, ...SKILL_NAMES.saasFlow.split('/')))
+    ) {
+      return canonicalizePath(candidate);
+    }
+  }
+
+  for (const candidate of candidates) {
+    if (isExistingDirectory(candidate)) {
+      return canonicalizePath(candidate);
+    }
+  }
+
+  throw new Error(
+    `Built-in skills directory not found relative to ${moduleDir}. Expected "skills/" alongside "src/" or "dist/".`,
+  );
+}
+
 
 /**
  * Validates and normalizes a relative template path, rejecting null bytes,
@@ -225,6 +267,60 @@ export function loadTemplate(
     filePath: builtinPath,
   };
 }
+
+/**
+ * Loads a built-in template directly from `templates/` via `import.meta.url`
+ * (ignoring `~/.dev-council/prompts/` overrides, used by `council install` for canonical agent definitions).
+ */
+export function loadBuiltinTemplate(
+  templateName: string,
+  options?: { builtinTemplatesDir?: string },
+): TemplateLoadResult {
+  const safeRel = sanitizeTemplateRelativePath(templateName);
+  const builtinDir = options?.builtinTemplatesDir
+    ? canonicalizePath(options.builtinTemplatesDir)
+    : resolveBuiltinTemplatesDir();
+  const builtinPath = resolveContainedFileIfExists(builtinDir, safeRel, 'built-in templates');
+  if (!builtinPath) {
+    throw new Error(`Built-in template "${safeRel}" not found in ${builtinDir}.`);
+  }
+  return {
+    name: safeRel,
+    content: fs.readFileSync(builtinPath, 'utf8'),
+    source: 'builtin',
+    filePath: builtinPath,
+  };
+}
+
+export interface BuiltinSkillLoadResult {
+  name: string;
+  content: string;
+  filePath: string;
+}
+
+/**
+ * Loads a built-in skill file from `skills/<skillName>` via `import.meta.url`
+ * with strict traversal and symlink containment validation.
+ */
+export function loadBuiltinSkill(
+  skillName: string = SKILL_NAMES.saasFlow,
+  options?: { builtinSkillsDir?: string },
+): BuiltinSkillLoadResult {
+  const safeRel = sanitizeTemplateRelativePath(skillName);
+  const builtinDir = options?.builtinSkillsDir
+    ? canonicalizePath(options.builtinSkillsDir)
+    : resolveBuiltinSkillsDir();
+  const builtinPath = resolveContainedFileIfExists(builtinDir, safeRel, 'built-in skills');
+  if (!builtinPath) {
+    throw new Error(`Built-in skill "${safeRel}" not found in ${builtinDir}.`);
+  }
+  return {
+    name: safeRel,
+    content: fs.readFileSync(builtinPath, 'utf8'),
+    filePath: builtinPath,
+  };
+}
+
 
 /**
  * Single-pass `{{KEY}}` template renderer.

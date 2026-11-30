@@ -639,3 +639,75 @@ export class CliExitError extends Error {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Milestone 5: Cross-Tool Skill Installer & Read-Only Environment Doctor
+// ---------------------------------------------------------------------------
+
+export type InstallTarget = 'antigravity' | 'dsh' | 'cursor' | 'codex' | 'claude';
+
+export type InstallScope = 'global' | 'workspace';
+
+export type InstallFileKind = 'skill' | 'agent' | 'cursor-rule';
+
+export type InstallFileAction = 'created' | 'updated' | 'unchanged' | 'skipped';
+
+export interface InstallFileResult {
+  target: InstallTarget;
+  kind: InstallFileKind;
+  path: string;
+  action: InstallFileAction;
+  reason?: string;
+}
+
+export interface InstallSummaryCounts {
+  total: number;
+  created: number;
+  updated: number;
+  unchanged: number;
+  skipped: number;
+}
+
+export interface InstallReport {
+  scope: InstallScope;
+  targets: InstallTarget[];
+  dryRun: boolean;
+  force: boolean;
+  userHome: string;
+  workspaceRoot?: string;
+  configInitialized: boolean;
+  configCreated: boolean;
+  configPath: string;
+  items: InstallFileResult[];
+  summary: InstallSummaryCounts;
+}
+
+export type DoctorCheckStatus = 'pass' | 'warn' | 'fail';
+
+export type DoctorCheckId =
+  | 'toolchain'
+  | 'config'
+  | 'subscription-cli'
+  | 'agy-credits-guard'
+  | 'workspace';
+
+export interface DoctorCheckItem {
+  id: DoctorCheckId;
+  title: string;
+  status: DoctorCheckStatus;
+  summary: string;
+  details?: Record<string, unknown>;
+  remediation?: string;
+}
+
+export interface DoctorSummaryCounts {
+  pass: number;
+  warn: number;
+  fail: number;
+}
+
+export interface DoctorReport {
+  ok: boolean;
+  summary: DoctorSummaryCounts;
+  checks: DoctorCheckItem[];
+}
+
