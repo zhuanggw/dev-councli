@@ -199,7 +199,7 @@ export function createTempPromptPayload(
   fs.writeFileSync(promptFilePath, rawPrompt, { encoding: 'utf8', mode: 0o600 });
 
   // Avoid double quotes `"` and cmd.exe metacharacters (`< > | & ^ %`) so Windows `.cmd` shims forward `%*` intact
-  const pointerPrompt = `Read the complete review prompt and context from UTF-8 file: ${promptFilePath} -- Follow all instructions inside strictly in read-only mode and do not modify any repository files.`;
+  const pointerPrompt = `Read the complete review prompt and context from UTF-8 file: ${promptFilePath} -- Follow all instructions inside strictly in read-only mode, do not modify any repository files, and do not run any shell commands.`;
 
   const cleanup = (): void => {
     try {
