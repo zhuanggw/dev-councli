@@ -56,9 +56,57 @@ function isAgyEnvelopeObject(obj: Record<string, unknown>): boolean {
       obj.status.toUpperCase(),
     );
   const hasPayloadField =
-    'response' in obj || 'error' in obj || 'structured_output' in obj;
+    'response' in obj ||
+    'error' in obj ||
+    'structured_output' in obj ||
+    'denied_actions' in obj ||
+    'denied_hints' in obj;
 
   return (hasAgyStatus && hasPayloadField) || (hasEnvelopeMeta && hasPayloadField);
+}
+
+function extractDeniedActions(obj: Record<string, unknown>): string[] {
+  const denied: string[] = [];
+
+  const pushUnique = (label: string): void => {
+    const trimmed = label.trim();
+    if (trimmed && !denied.includes(trimmed)) {
+      denied.push(trimmed);
+    }
+  };
+
+  if (Array.isArray(obj.denied_actions)) {
+    for (const entry of obj.denied_actions) {
+      if (typeof entry === 'string') {
+        pushUnique(entry);
+      } else if (isPlainObject(entry)) {
+        const displayName =
+          typeof entry.display_name === 'string'
+            ? entry.display_name.trim()
+            : typeof entry.name === 'string'
+              ? entry.name.trim()
+              : typeof entry.tool === 'string'
+                ? entry.tool.trim()
+                : '';
+        const action = typeof entry.action === 'string' ? entry.action.trim() : '';
+        if (displayName && action && displayName.toLowerCase() !== action.toLowerCase()) {
+          pushUnique(`${action}:${displayName}`);
+        } else if (displayName || action) {
+          pushUnique(displayName || action);
+        }
+      }
+    }
+  }
+
+  if (Array.isArray(obj.denied_hints)) {
+    for (const hint of obj.denied_hints) {
+      if (typeof hint === 'string') {
+        pushUnique(hint);
+      }
+    }
+  }
+
+  return denied;
 }
 
 function unwrapAgyEnvelopeRecord(
@@ -70,6 +118,7 @@ function unwrapAgyEnvelopeRecord(
 
   const status = typeof obj.status === 'string' ? obj.status.toUpperCase() : undefined;
   const errorText = typeof obj.error === 'string' ? obj.error.trim() : '';
+  const deniedActions = extractDeniedActions(obj);
 
   if ((status && status !== 'SUCCESS') || obj.is_error === true) {
     const detail = errorText || stderr.trim() || `Antigravity CLI exited with status "${status ?? 'ERROR'}"`;
@@ -94,6 +143,11 @@ function unwrapAgyEnvelopeRecord(
     if (errorText) {
       throw new Error(`[agy:ERROR] ${errorText}`);
     }
+    if (deniedActions.length > 0) {
+      throw new Error(
+        `[agy:DENIED] Antigravity CLI (\`agy\`) returned an empty response after headless mode auto-denied action(s): ${deniedActions.join(', ')}. Keep review prompts strictly read-only without shell commands.`,
+      );
+    }
     throw new Error('Antigravity CLI (`agy`) returned an empty response in JSON envelope.');
   }
 
@@ -109,6 +163,9 @@ function unwrapAgyEnvelopeRecord(
   }
   if (status) {
     metadata.status = status;
+  }
+  if (deniedActions.length > 0) {
+    metadata.deniedActions = deniedActions;
   }
 
   const usage = extractAgyUsage(obj.usage);

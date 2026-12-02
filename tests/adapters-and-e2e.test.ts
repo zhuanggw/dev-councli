@@ -379,6 +379,9 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
     expect(agyLog.args).toEqual(
       expect.arrayContaining(['-p', '--mode', 'plan', '--output-format', 'json', '--model', 'neon']),
     );
+    expect((agyLog.args as string[]).some((a) => a.includes('do not run any shell commands'))).toBe(
+      true,
+    );
     expect(agyLog.protectCreditsEnv).toBeNull();
 
     const cursorLog = logs.find((l) => l.cli === 'cursor')!;
@@ -404,7 +407,7 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
       ]),
     );
 
-    // Verify `agy` stream-json NDJSON, error-envelope, and empty-envelope edge cases across adapters
+    // Verify `agy` stream-json NDJSON, error-envelope, denied_actions, and empty-envelope edge cases across adapters
     const streamOut = [
       JSON.stringify({ event: 'init', conversation_id: 'c-1' }),
       JSON.stringify({
@@ -426,6 +429,28 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
     expect(() =>
       unwrapAgyOutput(JSON.stringify({ status: 'SUCCESS', response: '' }), '', 0),
     ).toThrow(/empty response/);
+    expect(() =>
+      unwrapAgyOutput(
+        JSON.stringify({
+          status: 'SUCCESS',
+          response: '',
+          structured_output: null,
+          denied_actions: [{ action: 'command', display_name: 'Bash' }],
+        }),
+        '',
+        0,
+      ),
+    ).toThrow(/\[agy:DENIED\].*command:Bash/);
+    const partialDenied = unwrapAgyOutput(
+      JSON.stringify({
+        status: 'SUCCESS',
+        response: '{"verdict":"approve","summary":"ok","findings":[]}',
+        denied_hints: ['command(git status) denied'],
+      }),
+      '',
+      0,
+    );
+    expect(partialDenied.metadata?.deniedActions).toEqual(['command(git status) denied']);
     expect(() =>
       parseClaudeOutput(
         JSON.stringify({ type: 'result', subtype: 'success', is_error: false, result: '' }),
