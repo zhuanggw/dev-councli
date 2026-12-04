@@ -48,7 +48,7 @@ const TASK_ASSUMPTION_SCHEMA: Record<string, unknown> = {
  */
 export const DESIGN_CRITIC_JSON_SCHEMA: Record<string, unknown> = {
   type: 'object',
-  required: ['verdict', 'summary', 'fatal_contradiction', 'fatal_reason', 'assumptions', 'findings'],
+  required: ['verdict', 'summary', 'fatal_contradiction', 'assumptions', 'findings'],
   properties: {
     verdict: { type: 'string', enum: ['approve', 'revise', 'halt'] },
     summary: { type: 'string' },
@@ -77,7 +77,6 @@ export const DESIGN_JUDGE_JSON_SCHEMA: Record<string, unknown> = {
     'verdict',
     'summary',
     'fatal_contradiction',
-    'fatal_reason',
     'assumptions',
     'findings',
     'implementation_notes',

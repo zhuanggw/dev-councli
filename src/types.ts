@@ -356,6 +356,8 @@ export interface CliAdapterContext {
   timeoutMs?: number;
   jsonSchemaFilePath?: string;
   userHome?: string;
+  /** Disable automatic attachment of default review agent (e.g. `council-reviewer`) for non-review tasks like checklist generation. */
+  disableDefaultAgent?: boolean;
 }
 
 export interface AdapterProgressEvent {
@@ -424,6 +426,8 @@ export interface AdapterInvokeOptions {
   jsonSchema?: Record<string, unknown>;
   /** Optional override for user home directory when resolving installed CLI agents. */
   userHome?: string;
+  /** Disable automatic default review agent (`council-reviewer`) for non-review prompts such as checklist enrichment. */
+  disableDefaultAgent?: boolean;
   /** Override per-attempt timeout in seconds. */
   timeoutSec?: number;
   /** Override max retries on `429` / capacity / overload errors. */
@@ -500,6 +504,8 @@ export interface ParallelInvokeOptions {
   jsonSchema?: Record<string, unknown>;
   /** Optional override for user home directory when resolving installed CLI agents. */
   userHome?: string;
+  /** Disable automatic default review agent (`council-reviewer`) for non-review prompts. */
+  disableDefaultAgent?: boolean;
   /** Max concurrent model executions (default: 4). */
   concurrency?: number;
   /** Command prefix used when rendering `--only <model>` retry hints (e.g. `council review-code my-task`). */

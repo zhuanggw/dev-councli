@@ -661,6 +661,44 @@ export interface BuildCodeReviewPromptParams {
   homeDir?: string;
 }
 
+/**
+ * Truncates long design specifications while preserving BOTH the head (Delta / Judge rulings / overview /
+ * schema) and tail (cross-repo API contracts, file change lists, acceptance & rollback criteria),
+ * preventing blind `.slice(0, N)` from discarding critical contract tables at the bottom of `04-design-final.md`.
+ */
+export function truncateDesignSpecPreservingEdges(text: string, maxChars: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxChars) {
+    return trimmed;
+  }
+  const minBudgetForEdges = 400;
+  if (maxChars < minBudgetForEdges) {
+    return trimmed.slice(0, maxChars);
+  }
+
+  const markerTemplate = (omitted: number): string =>
+    `\n\n... [middle ${omitted} chars omitted by council to preserve both top Judge rulings and bottom contracts/acceptance] ...\n\n`;
+  const reservedForMarker = markerTemplate(trimmed.length).length;
+  const available = Math.max(200, maxChars - reservedForMarker);
+  const headBudget = Math.floor(available * 0.65);
+  const tailBudget = available - headBudget;
+
+  let headSlice = trimmed.slice(0, headBudget);
+  const lastHeadNewline = headSlice.lastIndexOf('\n');
+  if (lastHeadNewline > Math.floor(headBudget * 0.8)) {
+    headSlice = headSlice.slice(0, lastHeadNewline);
+  }
+
+  let tailSlice = trimmed.slice(trimmed.length - tailBudget);
+  const firstTailNewline = tailSlice.indexOf('\n');
+  if (firstTailNewline > 0 && firstTailNewline < Math.floor(tailBudget * 0.2)) {
+    tailSlice = tailSlice.slice(firstTailNewline + 1);
+  }
+
+  const omittedChars = Math.max(0, trimmed.length - headSlice.length - tailSlice.length);
+  return `${headSlice}${markerTemplate(omittedChars)}${tailSlice}`;
+}
+
 export function buildCodeReviewPrompt(params: BuildCodeReviewPromptParams): {
   prompt: string;
   template: TemplateLoadResult;
@@ -711,7 +749,9 @@ export function buildCodeReviewPrompt(params: BuildCodeReviewPromptParams): {
 
   if (params.designMarkdown?.trim()) {
     sections.push('### 设计定稿 / Spec 参考（用于对齐验收）');
-    sections.push(redactInlineSecrets(params.designMarkdown.trim().slice(0, 20000)).text);
+    sections.push(
+      redactInlineSecrets(truncateDesignSpecPreservingEdges(params.designMarkdown, 36000)).text,
+    );
     sections.push('');
   }
 
@@ -756,7 +796,9 @@ export function buildChecklistAiPrompt(params: BuildChecklistAiPromptParams): st
 
   if (params.designMarkdown?.trim()) {
     sections.push('## 设计方案参考');
-    sections.push(redactInlineSecrets(params.designMarkdown.trim().slice(0, 16000)).text);
+    sections.push(
+      redactInlineSecrets(truncateDesignSpecPreservingEdges(params.designMarkdown, 24000)).text,
+    );
     sections.push('');
   }
 

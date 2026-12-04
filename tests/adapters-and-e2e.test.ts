@@ -5,7 +5,12 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { agyAdapter, inspectAgyStreamProgress, unwrapAgyOutput } from '../src/adapters/agy.js';
+import {
+  agyAdapter,
+  createAgyStreamProgressTracker,
+  inspectAgyStreamProgress,
+  unwrapAgyOutput,
+} from '../src/adapters/agy.js';
 import { executeReadOnlyToolCall } from '../src/adapters/api.js';
 import { parseClaudeOutput } from '../src/adapters/claude.js';
 import { parseCursorOutput } from '../src/adapters/cursor.js';
@@ -20,7 +25,11 @@ import {
 import { createDefaultConfig } from '../src/config.js';
 import { runCli } from '../src/index.js';
 import { cleanupAllChildProcesses, getTrackedChildPids } from '../src/process-cleanup.js';
-import { CODE_REVIEW_JSON_SCHEMA, DESIGN_JUDGE_JSON_SCHEMA } from '../src/schemas.js';
+import {
+  CODE_REVIEW_JSON_SCHEMA,
+  DESIGN_CRITIC_JSON_SCHEMA,
+  DESIGN_JUDGE_JSON_SCHEMA,
+} from '../src/schemas.js';
 import { readTaskTelemetry } from '../src/task.js';
 import { resolveWorkspace } from '../src/workspace.js';
 
@@ -388,10 +397,9 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
         '--model',
         'neon',
         '--disable-slash-commands',
-        '--print-timeout',
-        '175s',
       ]),
     );
+    expect(agyLog.args).not.toContain('--print-timeout');
     expect((agyLog.args as string[]).some((a) => a.includes('do not run any shell commands'))).toBe(
       true,
     );
@@ -502,6 +510,7 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
       { cwd: repoDir, workspace, timeoutMs: 120_000, jsonSchemaFilePath: '/tmp/s.json', userHome: fakeHome },
     );
     expect(planWithoutAgent.args).not.toContain('--agent');
+    expect(planWithoutAgent.args).not.toContain('--print-timeout');
     expect(planWithoutAgent.args).toEqual(
       expect.arrayContaining([
         '--output-format',
@@ -509,8 +518,6 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
         '--disable-slash-commands',
         '--effort',
         'high',
-        '--print-timeout',
-        '115s',
         '--json-schema',
         '/tmp/s.json',
         '--add-dir',
@@ -532,6 +539,24 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
     );
     expect(planWithAutoAgent.args).toEqual(expect.arrayContaining(['--agent', 'council-reviewer']));
 
+    // `disableDefaultAgent: true` (used by `checklist --ai`) suppresses default `council-reviewer`
+    // while still honoring an explicit `modelDef.agent` override
+    const planDisableDefaultAgent = agyAdapter.buildInvocation(
+      { adapter: 'agy', model: 'neon' },
+      { promptFilePath: '/tmp/p.md', pointerPrompt: 'Read /tmp/p.md' },
+      { cwd: repoDir, workspace, userHome: fakeHome, disableDefaultAgent: true },
+    );
+    expect(planDisableDefaultAgent.args).not.toContain('--agent');
+
+    const planExplicitAgentWithDisableDefault = agyAdapter.buildInvocation(
+      { adapter: 'agy', model: 'neon', agent: 'custom-helper' },
+      { promptFilePath: '/tmp/p.md', pointerPrompt: 'Read /tmp/p.md' },
+      { cwd: repoDir, workspace, userHome: fakeHome, disableDefaultAgent: true },
+    );
+    expect(planExplicitAgentWithDisableDefault.args).toEqual(
+      expect.arrayContaining(['--agent', 'custom-helper']),
+    );
+
     // Explicit `agent: false`, `disableSlashCommands: false`, `outputFormat: 'json'`, `useJsonSchema: false`
     const planOverrides = agyAdapter.buildInvocation(
       {
@@ -550,7 +575,12 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
     expect(planOverrides.args).not.toContain('--json-schema');
     expect(planOverrides.args).toEqual(expect.arrayContaining(['--output-format', 'json']));
 
-    // 2. `unwrapAgyOutput` prefers non-empty `structured_output` over `response`, and rejects `TIMEOUT`
+    // Verify `fatal_reason` is optional (not in `required`) in both Critic & Judge schemas
+    expect(DESIGN_CRITIC_JSON_SCHEMA.required).not.toContain('fatal_reason');
+    expect(DESIGN_JUDGE_JSON_SCHEMA.required).not.toContain('fatal_reason');
+
+    // 2. `unwrapAgyOutput` prefers non-empty `structured_output` over `response`, ignores empty `{}` / `[]`,
+    // rejects `TIMEOUT`, and fails fast on truncated NDJSON streams without terminal `result`
     const structuredRes = unwrapAgyOutput(
       JSON.stringify({
         event: 'result',
@@ -570,6 +600,34 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
     expect(structuredRes.usage?.totalTokens).toBe(1500);
     expect(structuredRes.metadata?.numTurns).toBe(2);
 
+    const emptyObjectStructuredRes = unwrapAgyOutput(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          status: 'SUCCESS',
+          structured_output: {},
+          response: '{"verdict":"approve","summary":"fell through empty object","findings":[]}',
+        },
+      }),
+      '',
+      0,
+    );
+    expect(JSON.parse(emptyObjectStructuredRes.content).summary).toBe('fell through empty object');
+
+    const emptyArrayStructuredRes = unwrapAgyOutput(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          status: 'SUCCESS',
+          structured_output: [],
+          response: '{"verdict":"approve","summary":"fell through empty array","findings":[]}',
+        },
+      }),
+      '',
+      0,
+    );
+    expect(JSON.parse(emptyArrayStructuredRes.content).summary).toBe('fell through empty array');
+
     expect(() =>
       unwrapAgyOutput(
         JSON.stringify({
@@ -581,16 +639,35 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
       ),
     ).toThrow(/\[agy:TIMEOUT\]/);
 
-    // 3. `inspectAgyStreamProgress` inspects partial stream-json NDJSON
+    // 3. `inspectAgyStreamProgress` & incremental `createAgyStreamProgressTracker` handle chunked NDJSON,
+    // and `unwrapAgyOutput` rejects incomplete streams (even on exitCode 0) instead of returning partial text
     const partialStream = [
       JSON.stringify({ event: 'init', conversation_id: 'conv-1' }),
-      JSON.stringify({ event: 'step_update', step_update: { turn: 3, denied_actions: [{ action: 'command', display_name: 'Bash' }] } }),
+      JSON.stringify({
+        event: 'step_update',
+        step_update: {
+          turn: 3,
+          text_delta: '{"verdict":"approve"',
+          denied_actions: [{ action: 'command', display_name: 'Bash' }],
+        },
+      }),
     ].join('\n');
+    expect(() => unwrapAgyOutput(partialStream, '', 0)).toThrow(
+      /\[agy:INCOMPLETE_STREAM\].*events=2.*turns=3.*last=step_update.*denied=command:Bash/,
+    );
+
     const progressSummary = inspectAgyStreamProgress(partialStream);
     expect(progressSummary.eventCount).toBe(2);
     expect(progressSummary.turnCount).toBe(3);
     expect(progressSummary.lastEvent).toBe('step_update');
     expect(progressSummary.deniedActions).toEqual(['command:Bash']);
+
+    const tracker = createAgyStreamProgressTracker();
+    const splitPoint = Math.floor(partialStream.length / 2);
+    tracker.pushChunk(partialStream.slice(0, splitPoint));
+    tracker.pushChunk(partialStream.slice(splitPoint));
+    tracker.flush();
+    expect(tracker.getSummary()).toEqual(progressSummary);
 
     // 4. End-to-end `invokeModel` creates & cleans up `--json-schema` temp file, propagates `[AGY_DENIED_ACTIONS]` warning,
     // and emits stream diagnostics on timeout

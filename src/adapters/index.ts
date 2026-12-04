@@ -25,7 +25,11 @@ import type {
   WorkspaceInfo,
 } from '../types.js';
 import { resolveWorkspace } from '../workspace.js';
-import { agyAdapter, inspectAgyStreamProgress } from './agy.js';
+import {
+  agyAdapter,
+  createAgyStreamProgressTracker,
+  inspectAgyStreamProgress,
+} from './agy.js';
 import { AdapterHttpError, invokeApiAdapter } from './api.js';
 import { claudeAdapter } from './claude.js';
 import { codexAdapter } from './codex.js';
@@ -612,6 +616,10 @@ function executeCliPlan(
     let timedOut = false;
     let aborted = false;
     let settled = false;
+    const streamTracker =
+      plan.adapter === 'agy' && options.onProgress
+        ? createAgyStreamProgressTracker()
+        : null;
 
     const child = spawn(target.file, target.args, {
       cwd: options.cwd,
@@ -655,28 +663,30 @@ function executeCliPlan(
         ? setInterval(() => {
             if (settled) return;
             const elapsedMs = Date.now() - startedAt;
-            if (plan.adapter === 'agy' && stdout.length > 0) {
-              const streamInfo = inspectAgyStreamProgress(stdout);
-              const detailParts: string[] = [`${Math.round(elapsedMs / 1000)}s elapsed`];
-              if (streamInfo.turnCount > 0) detailParts.push(`turns=${streamInfo.turnCount}`);
-              if (streamInfo.eventCount > 0) detailParts.push(`events=${streamInfo.eventCount}`);
-              if (streamInfo.lastEvent) detailParts.push(`last=${streamInfo.lastEvent}`);
-              options.onProgress!({
-                modelId: options.modelId,
-                adapter: plan.adapter,
-                elapsedMs,
-                ...(streamInfo.turnCount > 0 ? { turnCount: streamInfo.turnCount } : {}),
-                ...(streamInfo.eventCount > 0 ? { eventCount: streamInfo.eventCount } : {}),
-                message: `running (${detailParts.join(', ')})`,
-              });
-            } else {
-              options.onProgress!({
-                modelId: options.modelId,
-                adapter: plan.adapter,
-                elapsedMs,
-                message: `running (${Math.round(elapsedMs / 1000)}s elapsed)`,
-              });
+            if (streamTracker) {
+              const streamInfo = streamTracker.getSummary();
+              if (streamInfo.eventCount > 0 || streamInfo.turnCount > 0) {
+                const detailParts: string[] = [`${Math.round(elapsedMs / 1000)}s elapsed`];
+                if (streamInfo.turnCount > 0) detailParts.push(`turns=${streamInfo.turnCount}`);
+                if (streamInfo.eventCount > 0) detailParts.push(`events=${streamInfo.eventCount}`);
+                if (streamInfo.lastEvent) detailParts.push(`last=${streamInfo.lastEvent}`);
+                options.onProgress!({
+                  modelId: options.modelId,
+                  adapter: plan.adapter,
+                  elapsedMs,
+                  ...(streamInfo.turnCount > 0 ? { turnCount: streamInfo.turnCount } : {}),
+                  ...(streamInfo.eventCount > 0 ? { eventCount: streamInfo.eventCount } : {}),
+                  message: `running (${detailParts.join(', ')})`,
+                });
+                return;
+              }
             }
+            options.onProgress!({
+              modelId: options.modelId,
+              adapter: plan.adapter,
+              elapsedMs,
+              message: `running (${Math.round(elapsedMs / 1000)}s elapsed)`,
+            });
           }, heartbeatMs)
         : null;
     if (heartbeatTimer && typeof heartbeatTimer.unref === 'function') {
@@ -695,12 +705,15 @@ function executeCliPlan(
     child.stdout?.on('data', (chunk: Buffer | string) => {
       if (stdoutTruncated) return;
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      let appended = text;
       if (stdout.length + text.length > MAX_ADAPTER_STDOUT_CHARS) {
-        stdout += text.slice(0, Math.max(0, MAX_ADAPTER_STDOUT_CHARS - stdout.length));
+        appended = text.slice(0, Math.max(0, MAX_ADAPTER_STDOUT_CHARS - stdout.length));
+        stdout += appended;
         stdoutTruncated = true;
       } else {
-        stdout += text;
+        stdout += appended;
       }
+      streamTracker?.pushChunk(appended);
     });
 
     child.stderr?.on('data', (chunk: Buffer | string) => {
@@ -1303,6 +1316,7 @@ async function invokeModelInternal(
                 ...(options.workspace ? { workspace: options.workspace } : {}),
                 ...(tempSchema ? { jsonSchemaFilePath: tempSchema.filePath } : {}),
                 ...(options.userHome ? { userHome: options.userHome } : {}),
+                ...(options.disableDefaultAgent ? { disableDefaultAgent: true } : {}),
                 timeoutMs,
                 ...(options.env ? { env: options.env } : {}),
                 ...(options.signal ? { signal: options.signal } : {}),
@@ -1397,6 +1411,7 @@ async function runSingleCliAttempt(params: {
   workspace?: WorkspaceInfo;
   jsonSchemaFilePath?: string;
   userHome?: string;
+  disableDefaultAgent?: boolean;
   timeoutMs: number;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
@@ -1409,6 +1424,7 @@ async function runSingleCliAttempt(params: {
     timeoutMs: params.timeoutMs,
     ...(params.jsonSchemaFilePath ? { jsonSchemaFilePath: params.jsonSchemaFilePath } : {}),
     ...(params.userHome ? { userHome: params.userHome } : {}),
+    ...(params.disableDefaultAgent ? { disableDefaultAgent: true } : {}),
   });
 
   const outcome = await executeCliPlan(plan, {
@@ -1545,6 +1561,7 @@ export async function runModelsParallel(
             ...(options.workspace ? { workspace: options.workspace } : {}),
             ...(options.jsonSchema ? { jsonSchema: options.jsonSchema } : {}),
             ...(options.userHome ? { userHome: options.userHome } : {}),
+            ...(options.disableDefaultAgent ? { disableDefaultAgent: true } : {}),
             ...(options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
             ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
             ...(options.retryBaseDelayMs !== undefined

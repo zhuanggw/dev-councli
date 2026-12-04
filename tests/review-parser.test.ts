@@ -12,6 +12,7 @@ import {
   renderTemplate,
   resolveBuiltinTemplatesDir,
   TEMPLATE_NAMES,
+  truncateDesignSpecPreservingEdges,
 } from '../src/prompts.js';
 import {
   extractJsonFromOutput,
@@ -910,6 +911,28 @@ describe('P0: JSON Escape Repair, Fallback Safety, Judge Baseline Auto-Compositi
 
     // Identical stderr and stdout are deduplicated
     expect(formatGateFailureOutput({ stderr: 'same error', stdout: 'same error' })).toBe('same error');
+  });
+
+  it('truncateDesignSpecPreservingEdges keeps short specs intact and preserves both head Judge rulings and tail cross-repo contracts on long specs', () => {
+    const shortSpec = '# Short Spec\nAll details fit cleanly.';
+    expect(truncateDesignSpecPreservingEdges(shortSpec, 1000)).toBe(shortSpec);
+
+    const headBlock = '# Judge Rulings & Delta\n- P0: enforce tenant_id on all billing mutations\n';
+    const middleLines = Array.from(
+      { length: 200 },
+      (_, i) => `Middle narrative paragraph line ${i}: detailed historical background context.`,
+    ).join('\n');
+    const tailBlock =
+      '\n## Cross-Repo API Contracts & Acceptance\n| field | type |\n| seat_quota | int |\n';
+    const longSpec = `${headBlock}\n${middleLines}${tailBlock}`;
+
+    const truncated = truncateDesignSpecPreservingEdges(longSpec, 2000);
+    expect(truncated.length).toBeLessThanOrEqual(2000);
+    expect(truncated).toContain('# Judge Rulings & Delta');
+    expect(truncated).toContain('enforce tenant_id on all billing mutations');
+    expect(truncated).toContain('## Cross-Repo API Contracts & Acceptance');
+    expect(truncated).toContain('| seat_quota | int |');
+    expect(truncated).toContain('chars omitted by council to preserve both top Judge rulings and bottom contracts/acceptance');
   });
 });
 

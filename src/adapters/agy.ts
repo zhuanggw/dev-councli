@@ -178,6 +178,23 @@ function extractDeniedActions(obj: Record<string, unknown>): string[] {
   return denied;
 }
 
+function serializeNonEmptyStructuredOutput(value: unknown): string | null {
+  if (value === undefined || value === null) {
+    return null;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    return trimmed.length > 0 ? trimmed : null;
+  }
+  if (Array.isArray(value)) {
+    return value.length > 0 ? JSON.stringify(value, null, 2) : null;
+  }
+  if (isPlainObject(value)) {
+    return Object.keys(value).length > 0 ? JSON.stringify(value, null, 2) : null;
+  }
+  return JSON.stringify(value, null, 2);
+}
+
 function unwrapAgyEnvelopeRecord(
   rawObj: Record<string, unknown>,
   stderr: string,
@@ -194,18 +211,9 @@ function unwrapAgyEnvelopeRecord(
     throw new Error(`[agy:${status ?? 'ERROR'}] ${detail}`);
   }
 
-  // Prefer schema-enforced `structured_output` when populated (e.g. via `--json-schema`),
-  // falling back cleanly to `response` / `result` / `output`.
-  let content = '';
-  if (obj.structured_output !== undefined && obj.structured_output !== null) {
-    const serialized =
-      typeof obj.structured_output === 'string'
-        ? obj.structured_output.trim()
-        : JSON.stringify(obj.structured_output, null, 2);
-    if (serialized.length > 0) {
-      content = serialized;
-    }
-  }
+  // Prefer non-empty schema-enforced `structured_output` when populated (e.g. via `--json-schema`),
+  // ignoring empty `{}` / `[]` placeholders so real `response` text is never swallowed.
+  let content = serializeNonEmptyStructuredOutput(obj.structured_output) ?? '';
   if (!content && typeof obj.response === 'string' && obj.response.trim().length > 0) {
     content = obj.response.trim();
   } else if (!content && typeof obj.result === 'string' && obj.result.trim().length > 0) {
@@ -271,21 +279,28 @@ export interface AgyStreamProgressSummary {
   deniedActions: string[];
 }
 
+export interface AgyStreamProgressTracker {
+  pushChunk: (chunk: string) => void;
+  flush: () => void;
+  getSummary: () => AgyStreamProgressSummary;
+}
+
 /**
- * Inspects partial or complete `--output-format stream-json` NDJSON output for live progress
- * and post-timeout diagnostics.
+ * Incremental O(new-bytes) tracker for `--output-format stream-json` NDJSON output.
+ * Used by both live heartbeat callbacks (avoiding repeated full-stdout scans) and post-timeout diagnostics.
  */
-export function inspectAgyStreamProgress(stdout: string): AgyStreamProgressSummary {
+export function createAgyStreamProgressTracker(): AgyStreamProgressTracker {
+  let pendingLine = '';
   let eventCount = 0;
   let turnCount = 0;
   let lastEvent: string | undefined;
   const deniedSet = new Set<string>();
 
-  for (const rawLine of stdout.split(/\r?\n/)) {
+  const processLine = (rawLine: string): void => {
     const line = rawLine.trim();
-    if (!line) continue;
+    if (!line) return;
     const obj = tryParseJsonObject(line);
-    if (!obj) continue;
+    if (!obj) return;
 
     eventCount += 1;
     if (typeof obj.event === 'string' && obj.event.trim()) {
@@ -310,14 +325,43 @@ export function inspectAgyStreamProgress(stdout: string): AgyStreamProgressSumma
     for (const d of extractDeniedActions(candidate)) {
       deniedSet.add(d);
     }
-  }
+  };
 
-  return {
+  const pushChunk = (chunk: string): void => {
+    if (!chunk) return;
+    const combined = pendingLine + chunk;
+    const parts = combined.split(/\r?\n/);
+    pendingLine = parts.pop() ?? '';
+    for (const line of parts) {
+      processLine(line);
+    }
+  };
+
+  const flush = (): void => {
+    if (pendingLine.trim()) {
+      processLine(pendingLine);
+    }
+    pendingLine = '';
+  };
+
+  const getSummary = (): AgyStreamProgressSummary => ({
     eventCount,
     turnCount,
     ...(lastEvent ? { lastEvent } : {}),
     deniedActions: Array.from(deniedSet),
-  };
+  });
+
+  return { pushChunk, flush, getSummary };
+}
+
+/**
+ * Inspects partial or complete `--output-format stream-json` NDJSON output for post-timeout diagnostics.
+ */
+export function inspectAgyStreamProgress(stdout: string): AgyStreamProgressSummary {
+  const tracker = createAgyStreamProgressTracker();
+  tracker.pushChunk(stdout);
+  tracker.flush();
+  return tracker.getSummary();
 }
 
 /**
@@ -347,18 +391,15 @@ export function unwrapAgyOutput(stdout: string, stderr = '', exitCode = 0): Adap
       .filter((line) => line.length > 0);
 
     let resultEnvelope: Record<string, unknown> | null = null;
-    const streamedDeltas: string[] = [];
+    let sawStreamEvent = false;
 
     for (const line of lines) {
       const obj = tryParseJsonObject(line);
       if (!obj) continue;
       if (isAgyEnvelopeObject(obj)) {
         resultEnvelope = obj;
-      } else if (obj.event === 'step_update' && isPlainObject(obj.step_update)) {
-        const delta = obj.step_update.text_delta;
-        if (typeof delta === 'string') {
-          streamedDeltas.push(delta);
-        }
+      } else if (typeof obj.event === 'string' && obj.event.trim().length > 0) {
+        sawStreamEvent = true;
       }
     }
 
@@ -370,11 +411,20 @@ export function unwrapAgyOutput(stdout: string, stderr = '', exitCode = 0): Adap
       return unwrapped;
     }
 
-    if (streamedDeltas.length > 0 && exitCode === 0) {
-      const joined = streamedDeltas.join('').trim();
-      if (joined.length > 0) {
-        return { content: joined, metadata: { streamReconstructed: true } };
+    if (sawStreamEvent) {
+      const summary = inspectAgyStreamProgress(trimmed);
+      const parts: string[] = [];
+      if (summary.eventCount > 0) parts.push(`events=${summary.eventCount}`);
+      if (summary.turnCount > 0) parts.push(`turns=${summary.turnCount}`);
+      if (summary.lastEvent) parts.push(`last=${summary.lastEvent}`);
+      if (summary.deniedActions.length > 0) {
+        parts.push(`denied=${summary.deniedActions.join(',')}`);
       }
+      const diag = parts.length > 0 ? ` (${parts.join(', ')})` : '';
+      const detail = stderr.trim() ? ` ${stderr.trim()}` : '';
+      throw new Error(
+        `[agy:INCOMPLETE_STREAM] Antigravity CLI (\`agy\`) stream ended without a terminal result event${diag}.${detail}`,
+      );
     }
   }
 
@@ -428,6 +478,7 @@ export const agyAdapter: CliAdapter = {
       args.push('--agent', explicitAgent);
     } else if (
       modelDef.agent !== false &&
+      !context.disableDefaultAgent &&
       isAgyAgentInstalled(DEFAULT_AGY_REVIEW_AGENT, context.cwd, context.workspace, context.userHome)
     ) {
       args.push('--agent', DEFAULT_AGY_REVIEW_AGENT);
@@ -435,12 +486,6 @@ export const agyAdapter: CliAdapter = {
 
     if (modelDef.effort) {
       args.push('--effort', modelDef.effort);
-    }
-
-    // Ask `agy` to gracefully time out slightly before our hard subprocess kill so it can flush diagnostics
-    if (typeof context.timeoutMs === 'number' && context.timeoutMs >= 15_000) {
-      const gracefulSec = Math.max(10, Math.floor(context.timeoutMs / 1000) - 5);
-      args.push('--print-timeout', `${gracefulSec}s`);
     }
 
     if (modelDef.useJsonSchema !== false && context.jsonSchemaFilePath) {

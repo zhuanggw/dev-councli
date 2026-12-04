@@ -167,6 +167,7 @@ export function registerChecklistCommand(program: Command): void {
           cwd: workspace.rootDir,
           workspace,
           config,
+          disableDefaultAgent: true,
           ...(timeoutSec !== undefined ? { timeoutSec } : {}),
         });
 
