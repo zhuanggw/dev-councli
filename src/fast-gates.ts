@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
+import { resolveSpawnTarget } from './adapters/index.js';
 import {
   classifyFileExclusion,
   isGeneratedFilename,
@@ -93,10 +94,17 @@ function runSubprocessAsync(
     let timedOut = false;
     let settled = false;
 
-    const child = spawn(command, args, {
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, ...(options.env ?? {}) };
+    const useShell = options.shell ?? false;
+    const target = useShell
+      ? { file: command, args, windowsVerbatimArguments: false }
+      : resolveSpawnTarget(command, args, options.cwd, childEnv);
+
+    const child = spawn(target.file, target.args, {
       cwd: options.cwd,
-      shell: options.shell ?? false,
-      env: { ...process.env, ...(options.env ?? {}) },
+      shell: useShell,
+      windowsVerbatimArguments: target.windowsVerbatimArguments,
+      env: childEnv,
       detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -179,10 +187,12 @@ function commandExists(
   }
   let ok = false;
   try {
-    const res = spawnSync(command, args, {
+    const target = resolveSpawnTarget(command, args, cwd, process.env);
+    const res = spawnSync(target.file, target.args, {
       cwd,
       stdio: 'ignore',
       windowsHide: true,
+      windowsVerbatimArguments: target.windowsVerbatimArguments,
       timeout: 5000,
     });
     ok = !res.error && res.status === 0;
