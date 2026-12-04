@@ -13,12 +13,32 @@ import {
 import type {
   LinkedRepoEntry,
   LinkedWorkspaceGroup,
+  ProjectWorkspaceConfig,
   RepoRole,
   TechStack,
   WorkspaceInfo,
   WorkspaceRegistry,
   WorkspaceRepo,
+  WorkspaceRepoOverride,
 } from './types.js';
+
+const PROJECT_CONFIG_FILENAMES = ['.dev-council.yaml', '.dev-council.yml'];
+
+const VALID_REPO_ROLES: ReadonlySet<RepoRole> = new Set([
+  'frontend',
+  'backend',
+  'go-service',
+  'repo',
+]);
+
+const VALID_TECH_STACKS: ReadonlySet<TechStack> = new Set([
+  'vue',
+  'python',
+  'go',
+  'php',
+  'node',
+  'other',
+]);
 
 const SKIPPED_SCAN_DIRS = new Set([
   'node_modules',
@@ -47,12 +67,139 @@ export interface GitDirs {
   commonGitDir: string;
 }
 
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
 function isExistingDirectory(dirPath: string): boolean {
   try {
     return fs.statSync(dirPath).isDirectory();
   } catch {
     return false;
   }
+}
+
+/**
+ * Matches a repository directory name against an exact name or simple glob pattern (`*`, `?`).
+ */
+export function matchesRepoExcludePattern(repoName: string, pattern: string): boolean {
+  const trimmed = pattern.trim();
+  if (!trimmed) return false;
+  if (!trimmed.includes('*') && !trimmed.includes('?')) {
+    return process.platform === 'win32'
+      ? repoName.toLowerCase() === trimmed.toLowerCase()
+      : repoName === trimmed;
+  }
+  const escaped = trimmed.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+  const regexStr = `^${escaped.replaceAll('*', '.*').replaceAll('?', '.')}$`;
+  return new RegExp(regexStr, process.platform === 'win32' ? 'i' : '').test(repoName);
+}
+
+/**
+ * Loads optional workspace topology settings (`workspace.excludeRepos` and `workspace.repoOverrides`)
+ * from `.dev-council.yaml` or `.dev-council.yml` in `dirPath`.
+ */
+export function loadProjectWorkspaceConfig(dirPath: string): ProjectWorkspaceConfig {
+  for (const filename of PROJECT_CONFIG_FILENAMES) {
+    const fullPath = path.join(dirPath, filename);
+    if (!fs.existsSync(fullPath)) continue;
+    try {
+      const parsed = YAML.parse(fs.readFileSync(fullPath, 'utf8')) as unknown;
+      if (!isPlainObject(parsed) || !isPlainObject(parsed.workspace)) {
+        return {};
+      }
+      const ws = parsed.workspace;
+      const excludeRepos = Array.isArray(ws.excludeRepos)
+        ? Array.from(
+            new Set(
+              ws.excludeRepos
+                .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+                .map((item) => item.trim()),
+            ),
+          )
+        : undefined;
+
+      let repoOverrides: Record<string, WorkspaceRepoOverride> | undefined;
+      if (isPlainObject(ws.repoOverrides)) {
+        const cleaned: Record<string, WorkspaceRepoOverride> = {};
+        for (const [repoKey, rawOverride] of Object.entries(ws.repoOverrides)) {
+          const name = repoKey.trim();
+          if (!name || !isPlainObject(rawOverride)) continue;
+          const entry: WorkspaceRepoOverride = {};
+          if (typeof rawOverride.role === 'string' && VALID_REPO_ROLES.has(rawOverride.role as RepoRole)) {
+            entry.role = rawOverride.role as RepoRole;
+          }
+          if (typeof rawOverride.stack === 'string' && VALID_TECH_STACKS.has(rawOverride.stack as TechStack)) {
+            entry.stack = rawOverride.stack as TechStack;
+          }
+          if (entry.role || entry.stack) {
+            cleaned[name] = entry;
+          }
+        }
+        if (Object.keys(cleaned).length > 0) {
+          repoOverrides = cleaned;
+        }
+      }
+
+      return {
+        ...(excludeRepos && excludeRepos.length > 0 ? { excludeRepos } : {}),
+        ...(repoOverrides ? { repoOverrides } : {}),
+      };
+    } catch {
+      return {};
+    }
+  }
+  return {};
+}
+
+/**
+ * Updates `workspace.excludeRepos` inside `<rootDir>/.dev-council.yaml` (or existing `.dev-council.yml`)
+ * while preserving any unrelated sections such as `gates`.
+ */
+export function updateProjectWorkspaceExcludes(
+  rootDir: string,
+  options: { add?: string[]; remove?: string[] },
+): { configPath: string; excludeRepos: string[] } {
+  const existingPath = PROJECT_CONFIG_FILENAMES.map((name) => path.join(rootDir, name)).find((p) =>
+    fs.existsSync(p),
+  );
+  const configPath = existingPath ?? path.join(rootDir, PROJECT_CONFIG_FILENAMES[0]!);
+
+  let rootObj: Record<string, unknown> = {};
+  if (fs.existsSync(configPath)) {
+    const rawText = fs.readFileSync(configPath, 'utf8');
+    const parsed = YAML.parse(rawText) as unknown;
+    if (isPlainObject(parsed)) {
+      rootObj = parsed;
+    }
+  }
+
+  const wsObj: Record<string, unknown> = isPlainObject(rootObj.workspace)
+    ? { ...rootObj.workspace }
+    : {};
+  const current = Array.isArray(wsObj.excludeRepos)
+    ? wsObj.excludeRepos
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .map((item) => item.trim())
+    : [];
+
+  const nextSet = new Set<string>(current);
+  for (const pat of options.add ?? []) {
+    const trimmed = pat.trim();
+    if (trimmed) nextSet.add(trimmed);
+  }
+  for (const pat of options.remove ?? []) {
+    const trimmed = pat.trim();
+    if (trimmed) nextSet.delete(trimmed);
+  }
+
+  const nextList = Array.from(nextSet);
+  wsObj.excludeRepos = nextList;
+  rootObj.workspace = wsObj;
+
+  const doc = new YAML.Document(rootObj);
+  atomicWriteFileSync(configPath, doc.toString());
+  return { configPath, excludeRepos: nextList };
 }
 
 /**
@@ -232,13 +379,59 @@ export function ensureGitExclude(repoRoot: string): boolean {
   return true;
 }
 
+function hasPhpApplicationDir(repoRoot: string): boolean {
+  const appDir = path.join(repoRoot, 'application');
+  if (!isExistingDirectory(appDir)) return false;
+  if (
+    isExistingDirectory(path.join(appDir, 'controllers')) ||
+    isExistingDirectory(path.join(appDir, 'models')) ||
+    isExistingDirectory(path.join(appDir, 'views'))
+  ) {
+    return true;
+  }
+  try {
+    return fs.readdirSync(appDir).some((name) => name.toLowerCase().endsWith('.php'));
+  } catch {
+    return false;
+  }
+}
+
+function hasNestedPythonManifest(repoRoot: string): boolean {
+  let entries: fs.Dirent[];
+  try {
+    entries = fs.readdirSync(repoRoot, { withFileTypes: true });
+  } catch {
+    return false;
+  }
+  for (const entry of entries) {
+    if (entry.name.startsWith('.') || SKIPPED_SCAN_DIRS.has(entry.name)) continue;
+    if (!entry.isDirectory()) continue;
+    const childDir = path.join(repoRoot, entry.name);
+    // Do not inspect nested Git sub-repositories when classifying the enclosing repo
+    if (resolveGitDirs(childDir)) continue;
+    if (
+      fs.existsSync(path.join(childDir, 'pyproject.toml')) ||
+      fs.existsSync(path.join(childDir, 'requirements.txt'))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Classifies a Git repository's SaaS role and primary tech stack based on project manifests:
  * - `go.mod` -> `go-service` (`go`)
- * - `pyproject.toml` / `requirements.txt` -> `backend` (`python`)
+ * - `pyproject.toml` / `requirements.txt` / `Pipfile` / `setup.py` -> `backend` (`python`)
  * - `package.json` containing `vue` / `@vue/*` / `nuxt` -> `frontend` (`vue`)
+ * - `composer.json` / `index.php` / CodeIgniter `application/` -> `backend` (`php`)
+ * - 1st-level nested Python manifests (e.g. `scripts/requirements.txt`) -> `python` in `detectedStacks`
  */
-export function classifyRepo(repoRoot: string, roleOverride?: RepoRole): WorkspaceRepo {
+export function classifyRepo(
+  repoRoot: string,
+  roleOverride?: RepoRole,
+  stackOverride?: TechStack,
+): WorkspaceRepo {
   const canonicalRoot = canonicalizePath(repoRoot);
   const dirs = resolveGitDirs(canonicalRoot);
   if (!dirs) {
@@ -246,19 +439,27 @@ export function classifyRepo(repoRoot: string, roleOverride?: RepoRole): Workspa
   }
 
   const hasGo = fs.existsSync(path.join(canonicalRoot, 'go.mod'));
-  const hasPython =
+  const hasRootPython =
     fs.existsSync(path.join(canonicalRoot, 'pyproject.toml')) ||
     fs.existsSync(path.join(canonicalRoot, 'requirements.txt')) ||
     fs.existsSync(path.join(canonicalRoot, 'Pipfile')) ||
     fs.existsSync(path.join(canonicalRoot, 'setup.py'));
+  const hasPhp =
+    fs.existsSync(path.join(canonicalRoot, 'composer.json')) ||
+    fs.existsSync(path.join(canonicalRoot, 'index.php')) ||
+    hasPhpApplicationDir(canonicalRoot);
+  const hasNestedPython = !hasRootPython && hasNestedPythonManifest(canonicalRoot);
+  const hasPython = hasRootPython || hasNestedPython;
   const pkg = readPackageJsonSafe(canonicalRoot);
   const hasVue = hasVueDependency(pkg);
   const hasNode = pkg !== null;
 
   const detectedStacks: TechStack[] = [];
   if (hasVue) detectedStacks.push('vue');
-  if (hasPython) detectedStacks.push('python');
+  if (hasRootPython) detectedStacks.push('python');
   if (hasGo) detectedStacks.push('go');
+  if (hasPhp) detectedStacks.push('php');
+  if (hasNestedPython) detectedStacks.push('python');
   if (hasNode && !hasVue) detectedStacks.push('node');
   if (detectedStacks.length === 0) detectedStacks.push('other');
 
@@ -268,21 +469,36 @@ export function classifyRepo(repoRoot: string, roleOverride?: RepoRole): Workspa
   if (roleOverride) {
     role = roleOverride;
     if (roleOverride === 'frontend' && hasVue) stack = 'vue';
+    else if (roleOverride === 'backend' && hasRootPython) stack = 'python';
+    else if (roleOverride === 'backend' && hasPhp) stack = 'php';
     else if (roleOverride === 'backend' && hasPython) stack = 'python';
     else if (roleOverride === 'go-service' && hasGo) stack = 'go';
     else stack = detectedStacks[0]!;
-  } else if (hasGo && !hasPython && !hasVue) {
+  } else if (hasGo && !hasRootPython && !hasVue && !hasPhp) {
     role = 'go-service';
     stack = 'go';
-  } else if (hasPython && !hasVue) {
+  } else if (hasRootPython && !hasVue) {
     role = 'backend';
     stack = 'python';
   } else if (hasVue) {
     role = 'frontend';
     stack = 'vue';
+  } else if (hasPhp) {
+    role = 'backend';
+    stack = 'php';
+  } else if (hasNestedPython) {
+    role = 'backend';
+    stack = 'python';
   } else {
     role = 'repo';
     stack = hasNode ? 'node' : 'other';
+  }
+
+  if (stackOverride) {
+    stack = stackOverride;
+    if (!detectedStacks.includes(stackOverride)) {
+      detectedStacks.unshift(stackOverride);
+    }
   }
 
   const baseName = path.basename(canonicalRoot);
@@ -320,10 +536,20 @@ function sortAndUniqueRepos(repos: WorkspaceRepo[]): WorkspaceRepo[] {
   });
 }
 
+export interface ScanChildGitReposOptions {
+  excludeRepos?: string[];
+  repoOverrides?: Record<string, WorkspaceRepoOverride>;
+  onExcluded?: (repoName: string) => void;
+}
+
 /**
- * Scans 1st-level child directories of `parentDir` for Git repositories.
+ * Scans 1st-level child directories of `parentDir` for Git repositories,
+ * respecting optional `.dev-council.yaml` `workspace.excludeRepos` & `workspace.repoOverrides`.
  */
-export function scanChildGitRepos(parentDir: string): WorkspaceRepo[] {
+export function scanChildGitRepos(
+  parentDir: string,
+  options?: ScanChildGitReposOptions,
+): WorkspaceRepo[] {
   const canonicalParent = canonicalizePath(parentDir);
   let entries: fs.Dirent[];
   try {
@@ -331,6 +557,9 @@ export function scanChildGitRepos(parentDir: string): WorkspaceRepo[] {
   } catch {
     return [];
   }
+
+  const excludePatterns = options?.excludeRepos ?? [];
+  const repoOverrides = options?.repoOverrides ?? {};
 
   const found: WorkspaceRepo[] = [];
   for (const entry of entries) {
@@ -344,9 +573,17 @@ export function scanChildGitRepos(parentDir: string): WorkspaceRepo[] {
     }
     if (!isDir) continue;
 
-    if (resolveGitDirs(childPath)) {
-      found.push(classifyRepo(childPath));
+    if (!resolveGitDirs(childPath)) {
+      continue;
     }
+
+    if (excludePatterns.some((pat) => matchesRepoExcludePattern(entry.name, pat))) {
+      options?.onExcluded?.(entry.name);
+      continue;
+    }
+
+    const override = repoOverrides[entry.name];
+    found.push(classifyRepo(childPath, override?.role, override?.stack));
   }
 
   return sortAndUniqueRepos(found);
@@ -606,15 +843,19 @@ export function resolveWorkspace(
   const linkedGroup = findMatchingLinkedGroups(registry, candidates)[0];
 
   if (linkedGroup) {
+    const activeRoot = enclosingRepo ?? canonicalCwd;
+    const projectWsCfg = loadProjectWorkspaceConfig(activeRoot);
+    const repoOverrides = projectWsCfg.repoOverrides ?? {};
     const validRepos: WorkspaceRepo[] = [];
     for (const entry of linkedGroup.repos) {
       if (resolveGitDirs(entry.path)) {
-        validRepos.push(classifyRepo(entry.path, entry.roleOverride));
+        const repoName = path.basename(canonicalizePath(entry.path));
+        const override = repoOverrides[repoName];
+        validRepos.push(classifyRepo(entry.path, entry.roleOverride ?? override?.role, override?.stack));
       }
     }
     if (validRepos.length > 0) {
       // `.dev-flow/` always lands in the currently opened primary workspace root
-      const activeRoot = enclosingRepo ?? canonicalCwd;
       const workspace: WorkspaceInfo = {
         mode: 'linked',
         rootDir: activeRoot,
@@ -631,11 +872,14 @@ export function resolveWorkspace(
 
   // 2. Single Git repository (at `cwd` or enclosing parent directory, keeping submodules inside a repo clean)
   if (enclosingRepo) {
+    const projectWsCfg = loadProjectWorkspaceConfig(enclosingRepo);
+    const repoName = path.basename(enclosingRepo);
+    const override = projectWsCfg.repoOverrides?.[repoName];
     const workspace: WorkspaceInfo = {
       mode: 'single',
       rootDir: enclosingRepo,
       devFlowDir: getDevFlowDir(enclosingRepo),
-      repos: [classifyRepo(enclosingRepo)],
+      repos: [classifyRepo(enclosingRepo, override?.role, override?.stack)],
     };
     if (ensureExclude) {
       ensureWorkspaceGitExcludes(workspace);
@@ -644,15 +888,22 @@ export function resolveWorkspace(
   }
 
   // 3. Parent workspace directory containing 1st-level Git sub-repositories (e.g. frontend + backend + go-service)
-  const childRepos = scanChildGitRepos(canonicalCwd);
-  if (childRepos.length > 0) {
+  const projectWsCfg = loadProjectWorkspaceConfig(canonicalCwd);
+  const excludedRepos: string[] = [];
+  const childRepos = scanChildGitRepos(canonicalCwd, {
+    excludeRepos: projectWsCfg.excludeRepos,
+    repoOverrides: projectWsCfg.repoOverrides,
+    onExcluded: (name) => excludedRepos.push(name),
+  });
+  if (childRepos.length > 0 || excludedRepos.length > 0) {
     const workspace: WorkspaceInfo = {
-      mode: 'parent-multi',
+      mode: childRepos.length > 0 ? 'parent-multi' : 'none',
       rootDir: canonicalCwd,
       devFlowDir: getDevFlowDir(canonicalCwd),
       repos: childRepos,
+      ...(excludedRepos.length > 0 ? { excludedRepos: excludedRepos.sort() } : {}),
     };
-    if (ensureExclude) {
+    if (ensureExclude && childRepos.length > 0) {
       ensureWorkspaceGitExcludes(workspace);
     }
     return workspace;
@@ -664,5 +915,69 @@ export function resolveWorkspace(
     rootDir: canonicalCwd,
     devFlowDir: getDevFlowDir(canonicalCwd),
     repos: [],
+  };
+}
+
+/**
+ * Applies optional task-level `scopedRepos` (from `council start --repos`) to a resolved workspace,
+ * returning a scoped `WorkspaceInfo` without altering global workspace topology.
+ */
+export function applyTaskRepoScope(
+  workspace: WorkspaceInfo,
+  scopedRepos?: string[],
+): { workspace: WorkspaceInfo; warnings: string[] } {
+  if (!scopedRepos || scopedRepos.length === 0) {
+    return { workspace, warnings: [] };
+  }
+
+  const normalizedTargets = Array.from(
+    new Set(scopedRepos.map((r) => r.trim()).filter(Boolean)),
+  );
+  if (normalizedTargets.length === 0) {
+    return { workspace, warnings: [] };
+  }
+
+  const matchesRepo = (repo: WorkspaceRepo, target: string): boolean => {
+    if (process.platform === 'win32') {
+      const lower = target.toLowerCase();
+      return repo.name.toLowerCase() === lower || repo.id.toLowerCase() === lower;
+    }
+    return repo.name === target || repo.id === target;
+  };
+
+  const matched: WorkspaceRepo[] = [];
+  const missing: string[] = [];
+
+  for (const target of normalizedTargets) {
+    const hit = workspace.repos.find((r) => matchesRepo(r, target));
+    if (hit) {
+      if (!matched.some((m) => m.id === hit.id)) {
+        matched.push(hit);
+      }
+    } else {
+      missing.push(target);
+    }
+  }
+
+  const warnings: string[] = [];
+  if (missing.length > 0) {
+    warnings.push(
+      `[TASK_SCOPE_MISSING_REPO] Task scopedRepos references repo(s) not currently in workspace: ${missing.join(', ')}.`,
+    );
+  }
+
+  if (matched.length === 0) {
+    warnings.push(
+      '[TASK_SCOPE_EMPTY] None of the task scopedRepos matched workspace repositories; falling back to full workspace scope.',
+    );
+    return { workspace, warnings };
+  }
+
+  return {
+    workspace: {
+      ...workspace,
+      repos: sortAndUniqueRepos(matched),
+    },
+    warnings,
   };
 }

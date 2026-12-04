@@ -1794,12 +1794,20 @@ export function mergeCodeReviews(reviews: ParsedCodeReview[]): MergedCodeReview 
   const consensusConfirmed = findings.filter((f) => f.consensusCount >= 2).length;
 
   let verdict: CodeReviewVerdict = 'approve';
-  if (p0 > 0 || p1 > 0 || reviews.some((r) => r.verdict === 'request-changes')) {
-    verdict = 'request-changes';
-  } else if (p2 > 0 || reviews.some((r) => r.verdict === 'comment')) {
-    verdict = 'comment';
-  } else if (reviews.every((r) => r.parseFallback)) {
+  if (reviews.every((r) => r.parseFallback)) {
     verdict = 'unknown';
+  } else if (p0 > 0 || p1 > 0 || reviews.some((r) => r.verdict === 'request-changes')) {
+    verdict = 'request-changes';
+  } else if (fallbackModels.length > 0) {
+    verdict = 'comment';
+    warnings.push(
+      `[PARTIAL_PARSE_FALLBACK] Model(s) ${fallbackModels.join(', ')} fell back to raw text; verdict downgraded to "comment" for manual verification.`,
+    );
+  } else if (reviews.some((r) => r.verdict === 'comment')) {
+    verdict = 'comment';
+  } else {
+    // Unanimous `approve` remains `approve` even when non-blocking P2 suggestions exist
+    verdict = 'approve';
   }
 
   const summary =

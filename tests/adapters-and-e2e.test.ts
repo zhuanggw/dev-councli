@@ -1714,6 +1714,7 @@ describe('Milestone 4: 3-Repo (Vue + Python + Go) Core Workflow Commands End-to-
             hasDeltaSectionNote: promptText.includes('改为实时强一致扣减'),
             hasDeltaDocInSpec: promptText.includes('04-design-delta.md'),
             hasEnvSecret: promptText.includes('DO_NOT_LEAK_SECRET'),
+            hasUniqueCriticBody: promptText.includes('UNIQUE_CRITIC_BODY_SHOULD_NOT_ENTER_DELTA'),
           }) + '\\n',
           'utf8',
         );
@@ -2678,6 +2679,133 @@ describe('Milestone 4: 3-Repo (Vue + Python + Go) Core Workflow Commands End-to-
     );
     expect(stdoutGateRes.error).toBeInstanceOf(Error);
     expect(stdoutGateRes.stdout).toContain('F821 Undefined name stdout_only_err');
+  });
+
+  it('P1: supports council project --exclude, council start --repos scoping, design-aware cache fingerprinting, and clean delta fallback', async () => {
+    // 1. Add a sibling historical copy repo and exclude it via `council project --exclude *-copy`
+    const copyRepo = path.join(multiRoot, 'py-api-copy');
+    createCleanGitRepo(copyRepo, {
+      'pyproject.toml': '[project]\nname = "py-api-copy"\n',
+      'app/old.py': 'x = 1\n',
+    });
+
+    const excludeRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'project', '--exclude', '*-copy', '--json']),
+    );
+    expect(excludeRes.error).toBeUndefined();
+    const excludedProjectJson = JSON.parse(excludeRes.stdout) as {
+      repos: Array<{ name: string }>;
+      excludedRepos?: string[];
+    };
+    expect(excludedProjectJson.repos.map((r) => r.name)).not.toContain('py-api-copy');
+    expect(excludedProjectJson.excludedRepos).toEqual(['py-api-copy']);
+
+    // 2. Scope a task exclusively to `py-api` via `council start --repos py-api`
+    const scopedStart = await captureCliStdout(() =>
+      runCli(['node', 'council', 'start', 'scoped-task', '--repos', 'py-api', '--json']),
+    );
+    expect(scopedStart.error).toBeUndefined();
+    const { taskDir: scopedTaskDir, task: scopedManifest } = JSON.parse(scopedStart.stdout) as {
+      taskDir: string;
+      task: { scopedRepos?: string[]; repos: Array<{ name: string }> };
+    };
+    expect(scopedManifest.scopedRepos).toEqual(['py-api']);
+    expect(scopedManifest.repos.map((r) => r.name)).toEqual(['py-api']);
+
+    // Invalid repo name in `--repos` fails loudly
+    const badStart = await captureCliStdout(() =>
+      runCli(['node', 'council', 'start', 'bad-scope', '--repos', 'nonexistent-repo']),
+    );
+    expect(badStart.error).toBeInstanceOf(Error);
+    expect((badStart.error as Error).message).toMatch(/Invalid --repos/);
+
+    // 3. Modify files in ALL 3 repos, then run `checklist` on `scoped-task` -> ONLY `py-api` changes are packed!
+    applyValidMultiRepoChanges();
+    const scopedChecklist = await captureCliStdout(() =>
+      runCli(['node', 'council', 'checklist', 'scoped-task', '--json']),
+    );
+    expect(scopedChecklist.error).toBeUndefined();
+    const scopedChecklistJson = JSON.parse(scopedChecklist.stdout) as { outputPath: string };
+    const scopedChecklistMd = fs.readFileSync(scopedChecklistJson.outputPath, 'utf8');
+    expect(scopedChecklistMd).toContain('py-api');
+    expect(scopedChecklistMd).not.toContain('web-console');
+    expect(scopedChecklistMd).not.toContain('go-billing');
+
+    // 4. `computeContextFingerprint` changes when design spec, decisions, or budget change
+    const { computeContextFingerprint } = await import('../src/commands/review-code.js');
+    const dummyPack = {
+      workspaceMode: 'single' as const,
+      workspaceRoot: multiRoot,
+      generatedAt: new Date().toISOString(),
+      warnings: [],
+      files: [],
+      excluded: [],
+      stats: {
+        totalReposScanned: 1,
+        includedFiles: 0,
+        highRiskFiles: 0,
+        generatedSummaries: 0,
+        excludedFiles: 0,
+        excludedSensitive: 0,
+        excludedLockfiles: 0,
+        excludedBuildCache: 0,
+        redactedSecrets: 0,
+        totalChars: 0,
+        budgetChars: 120000,
+        truncated: false,
+      },
+      markdown: '',
+    };
+    const fp1 = computeContextFingerprint(dummyPack, { designMarkdown: 'v1', decisionsMarkdown: 'd1', budgetChars: 120000 });
+    const fp2 = computeContextFingerprint(dummyPack, { designMarkdown: 'v2', decisionsMarkdown: 'd1', budgetChars: 120000 });
+    const fp3 = computeContextFingerprint(dummyPack, { designMarkdown: 'v1', decisionsMarkdown: 'd2', budgetChars: 120000 });
+    const fp4 = computeContextFingerprint(dummyPack, { designMarkdown: 'v1', decisionsMarkdown: 'd1', budgetChars: 60000 });
+    expect(new Set([fp1, fp2, fp3, fp4]).size).toBe(4);
+
+    // 5. `--role delta` skips `[JSON_PARSE_FALLBACK]`-corrupted `04-design-final.md` in favor of clean `03-design-v2.md`
+    // AND omits full `02-design-critic.md` from delta prompt
+    fs.writeFileSync(
+      path.join(scopedTaskDir, '02-design-critic.md'),
+      '# Critic Report\nUNIQUE_CRITIC_BODY_SHOULD_NOT_ENTER_DELTA\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(scopedTaskDir, '03-design-v2.md'),
+      '# Clean v2 Baseline\nCLEAN_V2_FOR_DELTA\n',
+      'utf8',
+    );
+    fs.writeFileSync(
+      path.join(scopedTaskDir, '04-design-final.md'),
+      '# Final\n[JSON_PARSE_FALLBACK]\n## 原始模型输出（JSON 解析降级保留）\n{corrupted\n',
+      'utf8',
+    );
+
+    const deltaRes = await captureCliStdout(() =>
+      runCli([
+        'node',
+        'council',
+        'review-design',
+        'scoped-task',
+        '--role',
+        'delta',
+        '--section',
+        '改为实时强一致扣减',
+        '--json',
+      ]),
+    );
+    expect(deltaRes.error).toBeUndefined();
+    const deltaJson = JSON.parse(deltaRes.stdout) as {
+      inputFilename: string;
+      warnings: string[];
+    };
+    expect(deltaJson.inputFilename).toBe('03-design-v2.md');
+    expect(deltaJson.warnings.some((w) => w.includes('[SKIPPED_CORRUPTED_FINAL]'))).toBe(true);
+    const deltaLogs = fs
+      .readFileSync(invocationLogFile, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as { hasUniqueCriticBody?: boolean });
+    expect(deltaLogs[deltaLogs.length - 1]?.hasUniqueCriticBody).toBe(false);
   });
 });
 

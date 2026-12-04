@@ -363,12 +363,26 @@ export function computeDeployAndRollbackOrder(
   workspace: WorkspaceInfo,
   contextPack?: ContextPack,
 ): DeployOrderResult {
-  const byRole = new Map<RepoRole, string[]>();
-  for (const repo of workspace.repos) {
+  const changedRepoIds =
+    contextPack && contextPack.files.length > 0
+      ? new Set(contextPack.files.map((f) => f.repoId))
+      : null;
+
+  const activeRepos =
+    changedRepoIds && changedRepoIds.size > 0
+      ? workspace.repos.filter((r) => changedRepoIds.has(r.id))
+      : workspace.repos;
+  const effectiveRepos = activeRepos.length > 0 ? activeRepos : workspace.repos;
+
+  const byRole = new Map<RepoRole, typeof effectiveRepos>();
+  for (const repo of effectiveRepos) {
     const list = byRole.get(repo.role) ?? [];
-    list.push(`${repo.name} (${repo.stack})`);
+    list.push(repo);
     byRole.set(repo.role, list);
   }
+
+  const formatLabels = (repos: typeof effectiveRepos): string =>
+    repos.map((r) => `\`${r.name} (${r.stack})\``).join('、');
 
   const hasDbMigration = Boolean(
     contextPack?.files.some((f) => f.riskTags.includes('DB_MIGRATION')),
@@ -384,28 +398,35 @@ export function computeDeployAndRollbackOrder(
   const goRepos = byRole.get('go-service');
   if (goRepos && goRepos.length > 0) {
     deploySteps.push(
-      `**Go 下游服务**：发布 ${goRepos.map((n) => `\`${n}\``).join('、')}，确认健康检查与 gRPC/HTTP 契约就绪`,
+      `**Go 下游服务**：发布 ${formatLabels(goRepos)}，确认健康检查与 gRPC/HTTP 契约就绪`,
     );
   }
 
   const backendRepos = byRole.get('backend');
   if (backendRepos && backendRepos.length > 0) {
+    const stacks = new Set(backendRepos.map((r) => r.stack));
+    const backendLabel =
+      stacks.size === 1 && stacks.has('python')
+        ? 'Python 后端 API'
+        : stacks.size === 1 && stacks.has('php')
+          ? 'PHP 后端服务'
+          : '后端 API 服务';
     deploySteps.push(
-      `**Python 后端 API**：发布 ${backendRepos.map((n) => `\`${n}\``).join('、')}，确认鉴权、租户隔离与新接口生效`,
+      `**${backendLabel}**：发布 ${formatLabels(backendRepos)}，确认鉴权、租户隔离与新接口生效`,
     );
   }
 
   const frontendRepos = byRole.get('frontend');
   if (frontendRepos && frontendRepos.length > 0) {
     deploySteps.push(
-      `**Vue 前端应用**：发布 ${frontendRepos.map((n) => `\`${n}\``).join('、')}，切换静态资源并验证页面主流程`,
+      `**Vue 前端应用**：发布 ${formatLabels(frontendRepos)}，切换静态资源并验证页面主流程`,
     );
   }
 
   const genericRepos = byRole.get('repo');
   if (genericRepos && genericRepos.length > 0) {
     deploySteps.push(
-      `**项目仓库服务**：发布 ${genericRepos.map((n) => `\`${n}\``).join('、')} 并验证核心健康检查`,
+      `**项目仓库服务**：发布 ${formatLabels(genericRepos)} 并验证核心健康检查`,
     );
   }
 

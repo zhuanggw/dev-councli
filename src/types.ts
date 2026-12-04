@@ -66,9 +66,21 @@ export interface ModelListEntry {
 
 export type RepoRole = 'frontend' | 'backend' | 'go-service' | 'repo';
 
-export type TechStack = 'vue' | 'python' | 'go' | 'node' | 'other';
+export type TechStack = 'vue' | 'python' | 'go' | 'php' | 'node' | 'other';
 
 export type WorkspaceMode = 'single' | 'parent-multi' | 'linked' | 'none';
+
+export interface WorkspaceRepoOverride {
+  role?: RepoRole;
+  stack?: TechStack;
+}
+
+export interface ProjectWorkspaceConfig {
+  /** Directory names or simple glob patterns (`*`, `?`) excluded from `parent-multi` scanning (e.g. `repo-backend-copy`, `*-copy`). */
+  excludeRepos?: string[];
+  /** Optional per-repository role/stack overrides keyed by repository directory name. */
+  repoOverrides?: Record<string, WorkspaceRepoOverride>;
+}
 
 export interface WorkspaceRepo {
   id: string;
@@ -105,6 +117,8 @@ export interface WorkspaceInfo {
   rootDir: string;
   devFlowDir: string;
   repos: WorkspaceRepo[];
+  /** Repository directory names skipped via `.dev-council.yaml` `workspace.excludeRepos`. */
+  excludedRepos?: string[];
   linkedGroupId?: string;
 }
 
@@ -161,6 +175,8 @@ export interface TaskManifest {
   workspaceMode: WorkspaceMode;
   workspaceRoot: string;
   repos: TaskRepoSnapshot[];
+  /** Optional explicit task-level repository scope set via `council start --repos`. */
+  scopedRepos?: string[];
   fatalContradiction: boolean;
   fatalReason?: string;
   assumptions: TaskAssumption[];
@@ -256,7 +272,9 @@ export interface ContextPack {
 
 export type GateStatus = 'passed' | 'failed' | 'skipped';
 
-export type GateLanguage = 'python' | 'go' | 'vue' | 'custom';
+export type GateLanguage = 'python' | 'go' | 'vue' | 'typescript' | 'php' | 'custom';
+
+export type PythonRuffMode = 'errors-only' | 'full';
 
 export interface GateResult {
   repoId: string;
@@ -290,6 +308,14 @@ export interface CustomGateConfig {
 export interface ProjectGatesConfig {
   disableBuiltin?: GateLanguage[];
   customGates?: CustomGateConfig[];
+  /**
+   * Controls how `ruff check` runs on changed Python files:
+   * - `'errors-only'` (default): `--select E9,F63,F7,F82` (syntax / fatal undefined-name bugs only, so legacy lint debt never blocks)
+   * - `'full'`: run repository's full ruff rule set on changed files
+   */
+  pythonRuffMode?: PythonRuffMode;
+  /** Optional extra CLI arguments appended to `ruff check`. */
+  pythonRuffArgs?: string[];
 }
 
 export interface FastGatesOptions {
@@ -303,6 +329,8 @@ export interface FastGatesOptions {
   customGates?: CustomGateConfig[];
   /** Override Python tool selection for deterministic testing (`auto` | `ruff` | `py_compile`). */
   pythonTool?: 'auto' | 'ruff' | 'py_compile';
+  /** Override `ruff` rule scope (`errors-only` | `full`). */
+  pythonRuffMode?: PythonRuffMode;
 }
 
 export interface FastGatesReport {
