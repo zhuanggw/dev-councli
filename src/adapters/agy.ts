@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import type {
   AdapterParsedOutput,
   AdapterTokenUsage,
@@ -6,17 +9,82 @@ import type {
   CliInvocationPlan,
   CliPromptPayload,
   ModelDefinition,
+  WorkspaceInfo,
 } from '../types.js';
+
+export const DEFAULT_AGY_REVIEW_AGENT = 'council-reviewer';
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function isRegularFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function isSameOrSubdir(candidate: string, parent: string): boolean {
+  const rel = path.relative(path.resolve(parent), path.resolve(candidate));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+/**
+ * Checks whether an Antigravity agent markdown definition (e.g. `council-reviewer.md`)
+ * exists in the workspace (`.agents/agents/`) or global (`~/.gemini/antigravity/agents/`) directory.
+ */
+export function isAgyAgentInstalled(
+  agentName: string,
+  cwd: string,
+  workspace?: WorkspaceInfo,
+  userHome?: string,
+): boolean {
+  const trimmed = agentName.trim();
+  if (!trimmed || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..') || trimmed.includes('\0')) {
+    return false;
+  }
+  const filename = `${trimmed}.md`;
+  const candidates: string[] = [];
+  if (workspace?.rootDir) {
+    candidates.push(path.join(workspace.rootDir, '.agents', 'agents', filename));
+  }
+  candidates.push(path.join(cwd, '.agents', 'agents', filename));
+  candidates.push(path.join(userHome ?? os.homedir(), '.gemini', 'antigravity', 'agents', filename));
+  return candidates.some((p) => isRegularFile(p));
+}
+
+/**
+ * Returns linked/workspace repository paths located outside `cwd` so `agy --add-dir`
+ * can read cross-repo type/contract files in scattered multi-repo setups without triggering
+ * headless out-of-workspace `denied_actions`.
+ */
+export function resolveExternalWorkspaceDirs(cwd: string, workspace?: WorkspaceInfo): string[] {
+  if (!workspace || workspace.repos.length === 0) {
+    return [];
+  }
+  const dirs: string[] = [];
+  const seen = new Set<string>();
+  for (const repo of workspace.repos) {
+    const resolved = path.resolve(repo.path);
+    if (isSameOrSubdir(resolved, cwd)) {
+      continue;
+    }
+    const key = process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+    if (!seen.has(key)) {
+      seen.add(key);
+      dirs.push(resolved);
+    }
+  }
+  return dirs;
 }
 
 function renderTemplateArgs(
   template: string[],
   modelDef: ModelDefinition,
   payload: CliPromptPayload,
-  cwd: string,
+  context: CliAdapterContext,
 ): string[] {
   return template.map((token) =>
     token
@@ -24,7 +92,8 @@ function renderTemplateArgs(
       .replaceAll('{prompt_file}', payload.promptFilePath)
       .replaceAll('{pointer_prompt}', payload.pointerPrompt)
       .replaceAll('{prompt}', payload.pointerPrompt)
-      .replaceAll('{cwd}', cwd),
+      .replaceAll('{cwd}', context.cwd)
+      .replaceAll('{json_schema_file}', context.jsonSchemaFilePath ?? ''),
   );
 }
 
@@ -52,7 +121,7 @@ function isAgyEnvelopeObject(obj: Record<string, unknown>): boolean {
     isPlainObject(obj.usage);
   const hasAgyStatus =
     typeof obj.status === 'string' &&
-    ['SUCCESS', 'ERROR', 'CANCELED', 'CANCELLED', 'INTERRUPTED', 'INVALID', 'WAITING', 'RUNNING'].includes(
+    ['SUCCESS', 'ERROR', 'CANCELED', 'CANCELLED', 'INTERRUPTED', 'INVALID', 'WAITING', 'RUNNING', 'TIMEOUT'].includes(
       obj.status.toUpperCase(),
     );
   const hasPayloadField =
@@ -125,17 +194,23 @@ function unwrapAgyEnvelopeRecord(
     throw new Error(`[agy:${status ?? 'ERROR'}] ${detail}`);
   }
 
+  // Prefer schema-enforced `structured_output` when populated (e.g. via `--json-schema`),
+  // falling back cleanly to `response` / `result` / `output`.
   let content = '';
-  if (typeof obj.response === 'string' && obj.response.trim().length > 0) {
-    content = obj.response.trim();
-  } else if (obj.structured_output !== undefined && obj.structured_output !== null) {
-    content =
+  if (obj.structured_output !== undefined && obj.structured_output !== null) {
+    const serialized =
       typeof obj.structured_output === 'string'
         ? obj.structured_output.trim()
         : JSON.stringify(obj.structured_output, null, 2);
-  } else if (typeof obj.result === 'string' && obj.result.trim().length > 0) {
+    if (serialized.length > 0) {
+      content = serialized;
+    }
+  }
+  if (!content && typeof obj.response === 'string' && obj.response.trim().length > 0) {
+    content = obj.response.trim();
+  } else if (!content && typeof obj.result === 'string' && obj.result.trim().length > 0) {
     content = obj.result.trim();
-  } else if (typeof obj.output === 'string' && obj.output.trim().length > 0) {
+  } else if (!content && typeof obj.output === 'string' && obj.output.trim().length > 0) {
     content = obj.output.trim();
   }
 
@@ -187,6 +262,62 @@ function tryParseJsonObject(raw: string): Record<string, unknown> | null {
   } catch {
     return null;
   }
+}
+
+export interface AgyStreamProgressSummary {
+  eventCount: number;
+  turnCount: number;
+  lastEvent?: string;
+  deniedActions: string[];
+}
+
+/**
+ * Inspects partial or complete `--output-format stream-json` NDJSON output for live progress
+ * and post-timeout diagnostics.
+ */
+export function inspectAgyStreamProgress(stdout: string): AgyStreamProgressSummary {
+  let eventCount = 0;
+  let turnCount = 0;
+  let lastEvent: string | undefined;
+  const deniedSet = new Set<string>();
+
+  for (const rawLine of stdout.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const obj = tryParseJsonObject(line);
+    if (!obj) continue;
+
+    eventCount += 1;
+    if (typeof obj.event === 'string' && obj.event.trim()) {
+      lastEvent = obj.event.trim();
+    }
+
+    const candidate =
+      obj.event === 'result' && isPlainObject(obj.result)
+        ? obj.result
+        : isPlainObject(obj.step_update)
+          ? obj.step_update
+          : obj;
+
+    if (typeof candidate.num_turns === 'number' && candidate.num_turns > turnCount) {
+      turnCount = candidate.num_turns;
+    } else if (typeof candidate.turn === 'number' && candidate.turn > turnCount) {
+      turnCount = candidate.turn;
+    } else if (obj.event === 'step_update' && turnCount === 0) {
+      turnCount = 1;
+    }
+
+    for (const d of extractDeniedActions(candidate)) {
+      deniedSet.add(d);
+    }
+  }
+
+  return {
+    eventCount,
+    turnCount,
+    ...(lastEvent ? { lastEvent } : {}),
+    deniedActions: Array.from(deniedSet),
+  };
 }
 
 /**
@@ -268,19 +399,57 @@ export const agyAdapter: CliAdapter = {
     context: CliAdapterContext,
   ): CliInvocationPlan {
     const command = modelDef.command?.trim() || 'agy';
-    const args =
-      modelDef.argsTemplate && modelDef.argsTemplate.length > 0
-        ? renderTemplateArgs(modelDef.argsTemplate, modelDef, payload, context.cwd)
-        : [
-            '-p',
-            payload.pointerPrompt,
-            '--mode',
-            'plan',
-            '--output-format',
-            'json',
-            '--model',
-            modelDef.model,
-          ];
+    if (modelDef.argsTemplate && modelDef.argsTemplate.length > 0) {
+      return {
+        adapter: 'agy',
+        command,
+        args: renderTemplateArgs(modelDef.argsTemplate, modelDef, payload, context),
+      };
+    }
+
+    const outputFormat = modelDef.outputFormat ?? 'stream-json';
+    const args: string[] = [
+      '-p',
+      payload.pointerPrompt,
+      '--mode',
+      'plan',
+      '--output-format',
+      outputFormat,
+      '--model',
+      modelDef.model,
+    ];
+
+    if (modelDef.disableSlashCommands !== false) {
+      args.push('--disable-slash-commands');
+    }
+
+    const explicitAgent = typeof modelDef.agent === 'string' ? modelDef.agent.trim() : '';
+    if (explicitAgent) {
+      args.push('--agent', explicitAgent);
+    } else if (
+      modelDef.agent !== false &&
+      isAgyAgentInstalled(DEFAULT_AGY_REVIEW_AGENT, context.cwd, context.workspace, context.userHome)
+    ) {
+      args.push('--agent', DEFAULT_AGY_REVIEW_AGENT);
+    }
+
+    if (modelDef.effort) {
+      args.push('--effort', modelDef.effort);
+    }
+
+    // Ask `agy` to gracefully time out slightly before our hard subprocess kill so it can flush diagnostics
+    if (typeof context.timeoutMs === 'number' && context.timeoutMs >= 15_000) {
+      const gracefulSec = Math.max(10, Math.floor(context.timeoutMs / 1000) - 5);
+      args.push('--print-timeout', `${gracefulSec}s`);
+    }
+
+    if (modelDef.useJsonSchema !== false && context.jsonSchemaFilePath) {
+      args.push('--json-schema', context.jsonSchemaFilePath);
+    }
+
+    for (const extraDir of resolveExternalWorkspaceDirs(context.cwd, context.workspace)) {
+      args.push('--add-dir', extraDir);
+    }
 
     return {
       adapter: 'agy',
@@ -293,3 +462,4 @@ export const agyAdapter: CliAdapter = {
     return unwrapAgyOutput(stdout, stderr, exitCode);
   },
 };
+

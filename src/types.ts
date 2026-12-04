@@ -6,11 +6,23 @@ export type AdapterKind = 'agy' | 'cursor' | 'codex' | 'claude' | 'custom-cli' |
 
 export type ApiProvider = 'openai-compatible' | 'anthropic' | 'gemini';
 
+export type AgyEffortLevel = 'low' | 'medium' | 'high' | 'xhigh' | 'max';
+
 export interface ModelDefinition {
   adapter: AdapterKind;
   model: string;
   command?: string;
   argsTemplate?: string[];
+  /** Optional agent name for CLI adapters supporting `--agent` (e.g. `council-reviewer`); `false` disables auto-detection. */
+  agent?: string | false;
+  /** Optional reasoning effort level for `agy` (`low` | `medium` | `high` | `xhigh` | `max`). */
+  effort?: AgyEffortLevel;
+  /** Disable slash command & skill expansion in `agy` print mode (default: `true`). */
+  disableSlashCommands?: boolean;
+  /** Output format for `agy` adapter (`stream-json` default for streaming progress & diagnostics, or `json`). */
+  outputFormat?: 'json' | 'stream-json';
+  /** Enforce caller-supplied JSON Schema via `agy --json-schema` when available (default: `true`). */
+  useJsonSchema?: boolean;
   provider?: ApiProvider;
   apiKeyEnv?: string;
   baseUrlEnv?: string;
@@ -340,6 +352,19 @@ export interface AdapterParsedOutput {
 
 export interface CliAdapterContext {
   cwd: string;
+  workspace?: WorkspaceInfo;
+  timeoutMs?: number;
+  jsonSchemaFilePath?: string;
+  userHome?: string;
+}
+
+export interface AdapterProgressEvent {
+  modelId: string;
+  adapter: AdapterKind;
+  elapsedMs: number;
+  turnCount?: number;
+  eventCount?: number;
+  message: string;
 }
 
 export interface CliAdapter {
@@ -395,6 +420,10 @@ export interface AdapterInvokeOptions {
   config?: CouncilConfig;
   /** Optional override for model definition without mutating `config.yaml`. */
   modelDefinitionOverride?: ModelDefinition;
+  /** Optional JSON Schema enforced natively by adapters supporting `--json-schema` (e.g. `agy`). */
+  jsonSchema?: Record<string, unknown>;
+  /** Optional override for user home directory when resolving installed CLI agents. */
+  userHome?: string;
   /** Override per-attempt timeout in seconds. */
   timeoutSec?: number;
   /** Override max retries on `429` / capacity / overload errors. */
@@ -411,6 +440,8 @@ export interface AdapterInvokeOptions {
   failOnDirtyWrite?: boolean;
   /** Optional callback fired before sleeping on a `429/capacity` retry. */
   onRetry?: (info: RetryAttemptInfo) => void;
+  /** Optional periodic/stream progress callback (typically logged to stderr). */
+  onProgress?: (event: AdapterProgressEvent) => void;
   /** Optional diagnostic callback fired when the temporary prompt file is created. */
   onTempFileCreated?: (promptFilePath: string) => void;
 }
@@ -465,6 +496,10 @@ export interface ParallelInvokeOptions {
   workspace?: WorkspaceInfo;
   /** Optional loaded council config. */
   config?: CouncilConfig;
+  /** Optional JSON Schema enforced natively by supporting CLI adapters (e.g. `agy`). */
+  jsonSchema?: Record<string, unknown>;
+  /** Optional override for user home directory when resolving installed CLI agents. */
+  userHome?: string;
   /** Max concurrent model executions (default: 4). */
   concurrency?: number;
   /** Command prefix used when rendering `--only <model>` retry hints (e.g. `council review-code my-task`). */
@@ -477,6 +512,7 @@ export interface ParallelInvokeOptions {
   signal?: AbortSignal;
   failOnDirtyWrite?: boolean;
   onRetry?: (info: RetryAttemptInfo) => void;
+  onProgress?: (event: AdapterProgressEvent) => void;
 }
 
 export interface ParallelInvokeReport {
@@ -523,6 +559,7 @@ export interface JsonExtractResult {
   strategy: JsonExtractStrategy;
   data: Record<string, unknown> | null;
   rawText: string;
+  repairedEscapesCount?: number;
   error?: string;
 }
 
@@ -556,6 +593,7 @@ export interface ParsedDesignReview {
   finalDesignMarkdown?: string;
   extractStrategy: JsonExtractStrategy;
   parseFallback: boolean;
+  repairedEscapesCount?: number;
   rawOutput: string;
   warnings: string[];
 }
@@ -583,6 +621,7 @@ export interface ParsedCodeReview {
   findings: ReviewFinding[];
   extractStrategy: JsonExtractStrategy;
   parseFallback: boolean;
+  repairedEscapesCount?: number;
   rawOutput: string;
   warnings: string[];
 }
@@ -617,9 +656,37 @@ export interface CachedCodeReviewRun {
   createdAt: string;
   durationMs: number;
   attempts: number;
+  promptChars?: number;
+  contextChars?: number;
+  usage?: AdapterTokenUsage;
+  metadata?: Record<string, unknown>;
   dirtyWriteDetected: boolean;
   warnings: string[];
   parsed: ParsedCodeReview;
+}
+
+export interface TaskRunTelemetryEntry {
+  version: 1;
+  timestamp: string;
+  taskId: string;
+  command: 'review-design' | 'review-code' | 'checklist';
+  role?: string;
+  modelId: string;
+  adapter: AdapterKind;
+  model: string;
+  ok: boolean;
+  durationMs: number;
+  attempts: number;
+  promptChars?: number;
+  contextChars?: number;
+  usage?: AdapterTokenUsage;
+  metadata?: Record<string, unknown>;
+  extractStrategy?: JsonExtractStrategy;
+  parseFallback?: boolean;
+  repairedEscapesCount?: number;
+  dirtyWriteDetected?: boolean;
+  error?: string;
+  retryable?: boolean;
 }
 
 export interface TemplateLoadResult {

@@ -10,6 +10,7 @@ import {
   TASK_ARTIFACTS,
   type TaskAssumption,
   type TaskManifest,
+  type TaskRunTelemetryEntry,
   type TaskStage,
   type WorkspaceInfo,
 } from './types.js';
@@ -215,18 +216,79 @@ export function getCodeReviewRunsDir(workspaceRoot: string, rawTaskName: string)
   return path.join(getTaskDir(workspaceRoot, taskId), '.code-review-runs');
 }
 
+export function getTaskTelemetryPath(workspaceRoot: string, rawTaskName: string): string {
+  const taskId = sanitizeTaskId(rawTaskName);
+  return path.join(getTaskDir(workspaceRoot, taskId), '.runs-telemetry.jsonl');
+}
+
+/**
+ * Appends a single NDJSON telemetry record (model timing, token usage, turns, deniedActions,
+ * parse strategy, or failure reason) under `.dev-flow/<task>/.runs-telemetry.jsonl`.
+ * Best-effort: telemetry I/O errors never abort the primary workflow command.
+ */
+export function appendTaskTelemetry(
+  workspaceRoot: string,
+  rawTaskName: string,
+  entry: TaskRunTelemetryEntry,
+): void {
+  try {
+    const filePath = getTaskTelemetryPath(workspaceRoot, rawTaskName);
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.appendFileSync(filePath, `${JSON.stringify(entry)}\n`, 'utf8');
+  } catch {
+    // Telemetry is strictly diagnostic and must never fail a review command
+  }
+}
+
+export function readTaskTelemetry(
+  workspaceRoot: string,
+  rawTaskName: string,
+): TaskRunTelemetryEntry[] {
+  const filePath = getTaskTelemetryPath(workspaceRoot, rawTaskName);
+  if (!fs.existsSync(filePath)) {
+    return [];
+  }
+  try {
+    const lines = fs.readFileSync(filePath, 'utf8').split(/\r?\n/);
+    const records: TaskRunTelemetryEntry[] = [];
+    for (const line of lines) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      try {
+        const parsed = JSON.parse(trimmed) as Partial<TaskRunTelemetryEntry>;
+        if (parsed && parsed.version === 1 && typeof parsed.modelId === 'string') {
+          records.push(parsed as TaskRunTelemetryEntry);
+        }
+      } catch {
+        // Ignore malformed telemetry line
+      }
+    }
+    return records;
+  } catch {
+    return [];
+  }
+}
+
+export function isFallbackCorruptedDesignArtifact(markdown: string): boolean {
+  return markdown.includes('[JSON_PARSE_FALLBACK]') && markdown.includes('原始模型输出（JSON 解析降级保留）');
+}
+
 /**
  * Loads the effective design specification for downstream Stage 6 (`review-code`) and Stage 8 (`checklist`):
- * When `04-design-delta.md` exists, pins it above the base design artifact (`04-design-final.md` / `03-design-v2.md` / `01-design-v1.md`)
- * so overridden `[架构联动]` assumptions take highest precedence during code review and checklist generation.
+ * - When `04-design-delta.md` exists (and is not a JSON fallback dump), pins it above the base design artifact.
+ * - When `04-design-final.md` suffered `[JSON_PARSE_FALLBACK]` and a clean `03-design-v2.md` / `01-design-v1.md`
+ *   exists, prefers the clean design document instead of feeding 20KB+ of escaped raw JSON into downstream prompts.
  */
 export function loadEffectiveDesignSpec(
   workspaceRoot: string,
   rawTaskName: string,
 ): string | null {
-  const deltaContent = readTaskArtifact(workspaceRoot, rawTaskName, TASK_ARTIFACTS.designDelta);
+  const rawDelta = readTaskArtifact(workspaceRoot, rawTaskName, TASK_ARTIFACTS.designDelta);
+  const deltaContent =
+    rawDelta && !isFallbackCorruptedDesignArtifact(rawDelta) ? rawDelta : null;
   let baseContent: string | null = null;
   let baseFilename: string | null = null;
+  let fallbackFinalContent: string | null = null;
 
   for (const artifact of [
     TASK_ARTIFACTS.designFinal,
@@ -235,10 +297,19 @@ export function loadEffectiveDesignSpec(
   ]) {
     const candidate = readTaskArtifact(workspaceRoot, rawTaskName, artifact);
     if (candidate && candidate.trim().length > 0) {
+      if (artifact === TASK_ARTIFACTS.designFinal && isFallbackCorruptedDesignArtifact(candidate)) {
+        fallbackFinalContent = candidate.trim();
+        continue;
+      }
       baseContent = candidate.trim();
       baseFilename = artifact;
       break;
     }
+  }
+
+  if (!baseContent && fallbackFinalContent) {
+    baseContent = fallbackFinalContent;
+    baseFilename = TASK_ARTIFACTS.designFinal;
   }
 
   const trimmedDelta = deltaContent?.trim() ?? '';

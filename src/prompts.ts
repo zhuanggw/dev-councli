@@ -7,6 +7,7 @@ import type {
   ContextPack,
   DesignReviewRole,
   FastGatesReport,
+  GateResult,
   PackedDiffFile,
   RepoRole,
   TaskAssumption,
@@ -636,6 +637,19 @@ export function buildDesignReviewPrompt(params: BuildDesignReviewPromptParams): 
   return { prompt: sections.join('\n'), template };
 }
 
+/**
+ * Combines `stderr` and `stdout` from a failed fast-gate result so tools that emit
+ * diagnostics on stdout (such as `ruff check`, `eslint`, `pytest`, `php -l`) never show blank errors.
+ */
+export function formatGateFailureOutput(gate: Pick<GateResult, 'stdout' | 'stderr'>): string {
+  const err = gate.stderr.trim();
+  const out = gate.stdout.trim();
+  if (err && out) {
+    return err === out ? err : `${err}\n${out}`;
+  }
+  return err || out;
+}
+
 export interface BuildCodeReviewPromptParams {
   manifest: TaskManifest;
   workspace: WorkspaceInfo;
@@ -679,9 +693,10 @@ export function buildCodeReviewPrompt(params: BuildCodeReviewPromptParams): {
     sections.push('#### 失败的快检详情');
     for (const fg of failedGates) {
       sections.push(`- **[${fg.repoName}] ${fg.tool}**: ${fg.summary}`);
-      if (fg.stderr.trim()) {
+      const combinedDetail = formatGateFailureOutput(fg);
+      if (combinedDetail) {
         sections.push('```text');
-        sections.push(redactInlineSecrets(fg.stderr.trim().slice(0, 2000)).text);
+        sections.push(redactInlineSecrets(combinedDetail.slice(0, 2000)).text);
         sections.push('```');
       }
     }

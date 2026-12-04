@@ -396,6 +396,36 @@ function validateRawConfigDocument(
         ) {
           markBad(`Model "${id}" field "timeoutSec" must be a positive number.`);
         }
+        if (
+          def.agent !== undefined &&
+          def.agent !== false &&
+          (typeof def.agent !== 'string' || def.agent.trim().length === 0)
+        ) {
+          markBad(`Model "${id}" field "agent" must be a non-empty string or false.`);
+        }
+        if (
+          def.effort !== undefined &&
+          (typeof def.effort !== 'string' ||
+            !['low', 'medium', 'high', 'xhigh', 'max'].includes(def.effort))
+        ) {
+          markBad(`Model "${id}" field "effort" must be one of: low, medium, high, xhigh, max.`);
+        }
+        if (
+          def.disableSlashCommands !== undefined &&
+          typeof def.disableSlashCommands !== 'boolean'
+        ) {
+          markBad(`Model "${id}" field "disableSlashCommands" must be a boolean.`);
+        }
+        if (
+          def.outputFormat !== undefined &&
+          def.outputFormat !== 'json' &&
+          def.outputFormat !== 'stream-json'
+        ) {
+          markBad(`Model "${id}" field "outputFormat" must be "json" or "stream-json".`);
+        }
+        if (def.useJsonSchema !== undefined && typeof def.useJsonSchema !== 'boolean') {
+          markBad(`Model "${id}" field "useJsonSchema" must be a boolean.`);
+        }
         if ('apiKey' in def || 'api_key' in def) {
           markBad(
             `Model "${id}" contains a raw API key field in config.yaml; use "apiKeyEnv" with an environment variable name instead.`,

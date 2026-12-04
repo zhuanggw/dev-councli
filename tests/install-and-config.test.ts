@@ -1040,5 +1040,80 @@ describe('Milestone 5: Cross-Tool Skill Installer, dist/ Asset Resolution & Read
     const vanishedWsCheck = vanishedWsReport.checks.find((c) => c.id === 'workspace');
     expect(vanishedWsCheck?.status).toBe('warn');
     expect(vanishedWsCheck?.summary).toContain('missing repository path');
+
+    // 8. Doctor validates new optional agy runtime ModelDefinition fields (`agent`, `effort`, `disableSlashCommands`, `outputFormat`, `useJsonSchema`)
+    fs.writeFileSync(
+      getConfigFilePath(councilHome),
+      [
+        'version: 1',
+        'roles:',
+        '  critic: agy-neon',
+        '  judge: agy-opus',
+        '  delta: agy-opus',
+        '  code_reviewers: [agy-neon]',
+        'models:',
+        '  agy-neon:',
+        '    adapter: agy',
+        '    model: neon',
+        '    agent: council-reviewer',
+        '    effort: high',
+        '    disableSlashCommands: true',
+        '    outputFormat: stream-json',
+        '    useJsonSchema: true',
+        '  agy-opus:',
+        '    adapter: agy',
+        '    model: claude-opus-4-6',
+        '    agent: false',
+        '    effort: xhigh',
+        '    outputFormat: json',
+        'defaults:',
+        '  protectAiCredits: true',
+      ].join('\n'),
+      'utf8',
+    );
+    const validAgyFieldsReport = runDoctor({
+      cwd: tmpRoot,
+      homeDir: councilHome,
+      env: { DEV_COUNCIL_HOME: councilHome, PATH: pyFallbackBin },
+    });
+    expect(validAgyFieldsReport.checks.find((c) => c.id === 'config')?.status).toBe('pass');
+
+    fs.writeFileSync(
+      getConfigFilePath(councilHome),
+      [
+        'version: 1',
+        'roles:',
+        '  critic: agy-neon',
+        '  judge: agy-neon',
+        '  delta: agy-neon',
+        '  code_reviewers: [agy-neon]',
+        'models:',
+        '  agy-neon:',
+        '    adapter: agy',
+        '    model: neon',
+        '    effort: turbo',
+        '    outputFormat: xml',
+        '    agent: 123',
+        '    disableSlashCommands: "yes"',
+        '    useJsonSchema: "no"',
+        'defaults:',
+        '  protectAiCredits: true',
+      ].join('\n'),
+      'utf8',
+    );
+    const invalidAgyFieldsReport = runDoctor({
+      cwd: tmpRoot,
+      homeDir: councilHome,
+      env: { DEV_COUNCIL_HOME: councilHome, PATH: pyFallbackBin },
+    });
+    const invalidCfgCheck = invalidAgyFieldsReport.checks.find((c) => c.id === 'config');
+    expect(invalidCfgCheck?.status).toBe('fail');
+    const serializedErrors = JSON.stringify(invalidCfgCheck?.details);
+    expect(serializedErrors).toContain('field \\"effort\\"');
+    expect(serializedErrors).toContain('field \\"outputFormat\\"');
+    expect(serializedErrors).toContain('field \\"agent\\"');
+    expect(serializedErrors).toContain('field \\"disableSlashCommands\\"');
+    expect(serializedErrors).toContain('field \\"useJsonSchema\\"');
   });
 });
+

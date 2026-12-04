@@ -10,7 +10,9 @@ import {
   parseDesignReviewOutput,
   renderDesignReviewMarkdown,
 } from '../review-parser.js';
+import { getDesignReviewJsonSchema } from '../schemas.js';
 import {
+  appendTaskTelemetry,
   getTaskArtifactPath,
   loadTask,
   readDecisions,
@@ -21,6 +23,8 @@ import {
 import {
   CliExitError,
   TASK_ARTIFACTS,
+  type AdapterInvokeResult,
+  type AdapterProgressEvent,
   type DesignReviewRole,
   type FailedModelRun,
   type ParsedDesignReview,
@@ -141,6 +145,18 @@ function resolveTargetArtifact(role: DesignReviewRole): {
   };
 }
 
+function formatRunTimingSummary(runs: AdapterInvokeResult[]): string {
+  return runs
+    .map((r) => {
+      const parts: string[] = [`${(r.durationMs / 1000).toFixed(1)}s`];
+      const turns = r.metadata?.numTurns;
+      if (typeof turns === 'number') parts.push(`turns=${turns}`);
+      if (r.usage?.totalTokens !== undefined) parts.push(`tokens=${r.usage.totalTokens}`);
+      return `${r.modelId} (${parts.join(', ')})`;
+    })
+    .join(', ');
+}
+
 export function registerReviewDesignCommand(program: Command): void {
   program
     .command('review-design')
@@ -214,6 +230,13 @@ export function registerReviewDesignCommand(program: Command): void {
         priorAssumptions: manifest.assumptions,
       });
 
+      const designSchema = getDesignReviewJsonSchema(role);
+      const onProgress = opts.json
+        ? undefined
+        : (ev: AdapterProgressEvent): void => {
+            process.stderr.write(`[council] review-design(${role}) ${ev.modelId}: ${ev.message}\n`);
+          };
+
       const explicitModels = opts.model
         ? opts.model
             .split(',')
@@ -223,6 +246,7 @@ export function registerReviewDesignCommand(program: Command): void {
       const useParallel = Boolean(opts.parallel) || explicitModels.length > 1;
 
       const parsedReviews: ParsedDesignReview[] = [];
+      const succeededRuns: AdapterInvokeResult[] = [];
       let failedModels: FailedModelRun[] = [];
       let dirtyWriteWarning: string | undefined;
       const runtimeWarnings: string[] = [];
@@ -241,14 +265,35 @@ export function registerReviewDesignCommand(program: Command): void {
           cwd: workspace.rootDir,
           workspace,
           config,
+          jsonSchema: designSchema,
           retryCommandPrefix: `council review-design ${manifest.id} --role ${role} --parallel`,
           ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+          ...(onProgress ? { onProgress } : {}),
         });
 
         failedModels = report.failed;
         retryHints = report.retryHints;
         dirtyWriteWarning = report.dirtyWrite.warning;
         runtimeWarnings.push(...report.warnings);
+
+        for (const failed of report.failed) {
+          appendTaskTelemetry(workspace.rootDir, manifest.id, {
+            version: 1,
+            timestamp: new Date().toISOString(),
+            taskId: manifest.id,
+            command: 'review-design',
+            role,
+            modelId: failed.modelId,
+            adapter: failed.adapter,
+            model: failed.model,
+            ok: false,
+            durationMs: failed.durationMs,
+            attempts: failed.attempts,
+            promptChars: built.prompt.length,
+            error: failed.error,
+            retryable: failed.retryable,
+          });
+        }
 
         if (report.succeeded.length === 0) {
           const failureSummary = report.failed
@@ -261,39 +306,122 @@ export function registerReviewDesignCommand(program: Command): void {
         }
 
         for (const res of report.succeeded) {
-          parsedReviews.push(parseDesignReviewOutput(res.output, res.modelId, role));
+          succeededRuns.push(res);
+          runtimeWarnings.push(...res.warnings);
+          const parsed = parseDesignReviewOutput(res.output, res.modelId, role);
+          parsedReviews.push(parsed);
+          appendTaskTelemetry(workspace.rootDir, manifest.id, {
+            version: 1,
+            timestamp: new Date().toISOString(),
+            taskId: manifest.id,
+            command: 'review-design',
+            role,
+            modelId: res.modelId,
+            adapter: res.adapter,
+            model: res.model,
+            ok: true,
+            durationMs: res.durationMs,
+            attempts: res.attempts,
+            promptChars: built.prompt.length,
+            ...(res.usage ? { usage: res.usage } : {}),
+            ...(res.metadata ? { metadata: res.metadata } : {}),
+            extractStrategy: parsed.extractStrategy,
+            parseFallback: parsed.parseFallback,
+            ...(parsed.repairedEscapesCount ? { repairedEscapesCount: parsed.repairedEscapesCount } : {}),
+            dirtyWriteDetected: res.dirtyWrite.detected,
+          });
         }
       } else {
         const chosenModelId =
           opts.only?.trim() ||
           explicitModels[0] ||
           config.roles[role];
+        const singleStartedAt = Date.now();
+        const chosenDef = config.models[chosenModelId];
 
-        const singleRes = await invokeModel({
-          modelId: chosenModelId,
-          prompt: built.prompt,
-          cwd: workspace.rootDir,
-          workspace,
-          config,
-          ...(timeoutSec !== undefined ? { timeoutSec } : {}),
-        });
+        let singleRes: AdapterInvokeResult;
+        try {
+          singleRes = await invokeModel({
+            modelId: chosenModelId,
+            prompt: built.prompt,
+            cwd: workspace.rootDir,
+            workspace,
+            config,
+            jsonSchema: designSchema,
+            ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+            ...(onProgress ? { onProgress } : {}),
+          });
+        } catch (err) {
+          const errObj = err as Error & { attempts?: number; retryable?: boolean };
+          appendTaskTelemetry(workspace.rootDir, manifest.id, {
+            version: 1,
+            timestamp: new Date().toISOString(),
+            taskId: manifest.id,
+            command: 'review-design',
+            role,
+            modelId: chosenModelId,
+            adapter: chosenDef?.adapter ?? 'agy',
+            model: chosenDef?.model ?? chosenModelId,
+            ok: false,
+            durationMs: Date.now() - singleStartedAt,
+            attempts: typeof errObj.attempts === 'number' ? errObj.attempts : 1,
+            promptChars: built.prompt.length,
+            error: err instanceof Error ? err.message : String(err),
+            ...(typeof errObj.retryable === 'boolean' ? { retryable: errObj.retryable } : {}),
+          });
+          throw err;
+        }
 
+        succeededRuns.push(singleRes);
         dirtyWriteWarning = singleRes.dirtyWrite.warning;
         runtimeWarnings.push(...singleRes.warnings);
-        parsedReviews.push(parseDesignReviewOutput(singleRes.output, singleRes.modelId, role));
+        const parsed = parseDesignReviewOutput(singleRes.output, singleRes.modelId, role);
+        parsedReviews.push(parsed);
+        appendTaskTelemetry(workspace.rootDir, manifest.id, {
+          version: 1,
+          timestamp: new Date().toISOString(),
+          taskId: manifest.id,
+          command: 'review-design',
+          role,
+          modelId: singleRes.modelId,
+          adapter: singleRes.adapter,
+          model: singleRes.model,
+          ok: true,
+          durationMs: singleRes.durationMs,
+          attempts: singleRes.attempts,
+          promptChars: built.prompt.length,
+          ...(singleRes.usage ? { usage: singleRes.usage } : {}),
+          ...(singleRes.metadata ? { metadata: singleRes.metadata } : {}),
+          extractStrategy: parsed.extractStrategy,
+          parseFallback: parsed.parseFallback,
+          ...(parsed.repairedEscapesCount ? { repairedEscapesCount: parsed.repairedEscapesCount } : {}),
+          dirtyWriteDetected: singleRes.dirtyWrite.detected,
+        });
       }
 
       const merged = mergeDesignReviews(parsedReviews, role);
+      const uniqueRuntimeWarnings = Array.from(new Set([...runtimeWarnings, ...merged.warnings]));
+      const mergedWithWarnings = {
+        ...merged,
+        warnings: uniqueRuntimeWarnings,
+      };
       const target = resolveTargetArtifact(role);
-      const halted = merged.fatalContradiction;
+      const halted = mergedWithWarnings.fatalContradiction;
       const nextStage: TaskStage = halted ? 'design-halt' : target.normalStage;
 
-      const markdown = renderDesignReviewMarkdown(merged, {
+      const markdown = renderDesignReviewMarkdown(mergedWithWarnings, {
         taskId: manifest.id,
         taskTitle: manifest.title,
         inputFilename: inputDoc.filename,
         failedModels,
         dirtyWriteWarning,
+        preservedAssumptions: manifest.assumptions,
+        ...(role === 'judge'
+          ? {
+              baselineDesignMarkdown: inputDoc.content,
+              baselineSourceFilename: inputDoc.filename,
+            }
+          : {}),
       });
 
       const outputPath = writeTaskArtifact(
@@ -305,25 +433,32 @@ export function registerReviewDesignCommand(program: Command): void {
 
       // Preserve existing assumptions if every model fell back to raw text (avoid wiping prior structured assumptions)
       const allFallback = parsedReviews.every((r) => r.parseFallback);
-      const nextAssumptions = allFallback ? manifest.assumptions : merged.assumptions;
+      const nextAssumptions = allFallback ? manifest.assumptions : mergedWithWarnings.assumptions;
 
       const updatedManifest = updateTask(workspace.rootDir, manifest.id, {
         stage: nextStage,
         fatalContradiction: halted,
-        fatalReason: halted ? (merged.fatalReason ?? merged.summary) : null,
+        fatalReason: halted ? (mergedWithWarnings.fatalReason ?? mergedWithWarnings.summary) : null,
         assumptions: nextAssumptions,
         artifacts: {
           [target.key]: target.filename,
         },
       });
 
-      const allWarnings = [...runtimeWarnings, ...merged.warnings];
+      const allWarnings = uniqueRuntimeWarnings;
       const archAssumptions = updatedManifest.assumptions.filter(
         (a) => a.impact === 'architectural',
       );
       const localAssumptions = updatedManifest.assumptions.filter(
         (a) => a.impact === 'local',
       );
+      const runMetrics = succeededRuns.map((r) => ({
+        modelId: r.modelId,
+        durationMs: r.durationMs,
+        attempts: r.attempts,
+        ...(r.usage ? { usage: r.usage } : {}),
+        ...(r.metadata ? { metadata: r.metadata } : {}),
+      }));
 
       if (opts.json) {
         process.stdout.write(
@@ -335,14 +470,15 @@ export function registerReviewDesignCommand(program: Command): void {
               halted,
               fatalContradiction: halted,
               fatalReason: updatedManifest.fatalReason ?? null,
-              verdict: merged.verdict,
+              verdict: mergedWithWarnings.verdict,
               outputPath,
               inputFilename: inputDoc.filename,
-              models: merged.models,
+              models: mergedWithWarnings.models,
+              runMetrics,
               assumptions: updatedManifest.assumptions,
               architecturalAssumptionsCount: archAssumptions.length,
               localAssumptionsCount: localAssumptions.length,
-              findings: merged.findings,
+              findings: mergedWithWarnings.findings,
               failedModels,
               retryHints,
               warnings: allWarnings,
@@ -356,12 +492,12 @@ export function registerReviewDesignCommand(program: Command): void {
           `Design review (${role}) completed for task "${updatedManifest.id}"\n`,
         );
         process.stdout.write(`  Stage:       ${updatedManifest.stage}\n`);
-        process.stdout.write(`  Verdict:     ${merged.verdict}\n`);
+        process.stdout.write(`  Verdict:     ${mergedWithWarnings.verdict}\n`);
         process.stdout.write(`  Halted:      ${halted ? 'true (fatal_contradiction)' : 'false'}\n`);
-        process.stdout.write(`  Models:      ${merged.models.join(', ')}\n`);
+        process.stdout.write(`  Models:      ${formatRunTimingSummary(succeededRuns) || mergedWithWarnings.models.join(', ')}\n`);
         process.stdout.write(`  Output:      ${outputPath}\n`);
         process.stdout.write(
-          `  Findings:    ${merged.findings.length} | Assumptions: ${archAssumptions.length} [架构联动], ${localAssumptions.length} [局部改动]\n`,
+          `  Findings:    ${mergedWithWarnings.findings.length} | Assumptions: ${archAssumptions.length} [架构联动], ${localAssumptions.length} [局部改动]\n`,
         );
 
         if (halted) {

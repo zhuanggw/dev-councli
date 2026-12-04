@@ -30,6 +30,8 @@ const DESIGN_CORE_KEYS = new Set([
   'issues',
   'final_design_markdown',
   'finalDesignMarkdown',
+  'final_design_summary',
+  'finalDesignSummary',
   'revised_sections_markdown',
   'revisedSectionsMarkdown',
 ]);
@@ -63,16 +65,97 @@ const SEVERITY_RANK: Record<ReviewSeverity, number> = {
   P2: 1,
 };
 
+const VALID_SIMPLE_JSON_ESCAPES = new Set(['"', '\\', '/', 'b', 'f', 'n', 'r', 't']);
+const HEX_QUAD_RE = /^[0-9a-fA-F]{4}$/;
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function tryParsePlainObject(text: string): Record<string, unknown> | null {
+/**
+ * Lexer-aware repair for invalid single-backslash escapes inside JSON string literals
+ * (for example Markdown table pipes `\|`, regex `\d`/`\s`, or unescaped Windows path segments)
+ * while strictly leaving valid RFC 8259 escapes (`\"`, `\\`, `\/`, `\b`, `\f`, `\n`, `\r`, `\t`, `\uXXXX`) intact.
+ */
+export function repairInvalidJsonEscapes(text: string): {
+  repaired: string;
+  repairedCount: number;
+} {
+  let inString = false;
+  let repairedCount = 0;
+  const out: string[] = [];
+  const len = text.length;
+
+  let i = 0;
+  while (i < len) {
+    const ch = text[i]!;
+    if (!inString) {
+      out.push(ch);
+      if (ch === '"') {
+        inString = true;
+      }
+      i += 1;
+      continue;
+    }
+
+    if (ch === '"') {
+      inString = false;
+      out.push(ch);
+      i += 1;
+      continue;
+    }
+
+    if (ch === '\\' && i + 1 < len) {
+      const next = text[i + 1]!;
+      if (VALID_SIMPLE_JSON_ESCAPES.has(next)) {
+        out.push(ch, next);
+        i += 2;
+        continue;
+      }
+      if (next === 'u' && i + 5 < len && HEX_QUAD_RE.test(text.slice(i + 2, i + 6))) {
+        out.push(text.slice(i, i + 6));
+        i += 6;
+        continue;
+      }
+      // Invalid escape inside JSON string literal -> double the backslash
+      out.push('\\\\', next);
+      repairedCount += 1;
+      i += 2;
+      continue;
+    }
+
+    out.push(ch);
+    i += 1;
+  }
+
+  return {
+    repaired: repairedCount > 0 ? out.join('') : text,
+    repairedCount,
+  };
+}
+
+interface ParsedPlainObjectResult {
+  data: Record<string, unknown>;
+  repairedEscapesCount: number;
+}
+
+function tryParsePlainObject(text: string): ParsedPlainObjectResult | null {
   try {
     const parsed: unknown = JSON.parse(text);
-    return isPlainObject(parsed) ? parsed : null;
+    return isPlainObject(parsed) ? { data: parsed, repairedEscapesCount: 0 } : null;
   } catch {
-    return null;
+    const { repaired, repairedCount } = repairInvalidJsonEscapes(text);
+    if (repairedCount === 0) {
+      return null;
+    }
+    try {
+      const parsed: unknown = JSON.parse(repaired);
+      return isPlainObject(parsed)
+        ? { data: parsed, repairedEscapesCount: repairedCount }
+        : null;
+    } catch {
+      return null;
+    }
   }
 }
 
@@ -102,6 +185,7 @@ function scoreObjectBySchema(
 
 interface CandidateObject {
   data: Record<string, unknown>;
+  repairedEscapesCount: number;
   score: number;
   tagBonus: number;
   order: number;
@@ -192,11 +276,12 @@ function extractFromCodeFences(
       const inner = text.slice(open.contentStart, close.lineStart).trim();
       if (inner.startsWith('{')) {
         const parsed = tryParsePlainObject(inner);
-        if (parsed && hasAnyKey(parsed, requiredAnyKey)) {
-          const score = scoreObjectBySchema(parsed, preferredKeys);
+        if (parsed && hasAnyKey(parsed.data, requiredAnyKey)) {
+          const score = scoreObjectBySchema(parsed.data, preferredKeys);
           if (!requirePreferredKey || score > 0) {
             candidates.push({
-              data: parsed,
+              data: parsed.data,
+              repairedEscapesCount: parsed.repairedEscapesCount,
               score,
               tagBonus: isJsonTag ? 2 : 1,
               order: order++,
@@ -285,11 +370,12 @@ function extractFromBalancedBraces(
     if (matchedEnd !== -1) {
       const slice = text.slice(openIdx, matchedEnd + 1);
       const parsed = tryParsePlainObject(slice);
-      if (parsed && hasAnyKey(parsed, requiredAnyKey)) {
-        const score = scoreObjectBySchema(parsed, preferredKeys);
+      if (parsed && hasAnyKey(parsed.data, requiredAnyKey)) {
+        const score = scoreObjectBySchema(parsed.data, preferredKeys);
         if (!requirePreferredKey || score > 0) {
           candidates.push({
-            data: parsed,
+            data: parsed.data,
+            repairedEscapesCount: parsed.repairedEscapesCount,
             score,
             tagBonus: 0,
             order: order++,
@@ -314,8 +400,8 @@ export interface ExtractJsonOptions {
 }
 
 /**
- * 3-layer fault-tolerant JSON object extractor with graceful fallback:
- * 1. Direct `JSON.parse` on trimmed output
+ * 3-layer fault-tolerant JSON object extractor with invalid-escape repair & graceful fallback:
+ * 1. Direct `JSON.parse` on trimmed output (with safe invalid-escape repair fallback)
  * 2. Markdown code-fence extraction (` ```json ` / `~~~json` / ` ``` `)
  * 3. Lexer-aware balanced `{ ... }` scanning (string & escape aware)
  * 4. Graceful `fallback` returning `ok: false` while preserving `rawText` verbatim
@@ -340,16 +426,19 @@ export function extractJsonFromOutput(
     };
   }
 
-  // Layer 1: Direct JSON.parse
+  // Layer 1: Direct JSON.parse (with invalid escape repair fallback)
   const directParsed = tryParsePlainObject(stripped);
-  if (directParsed && hasAnyKey(directParsed, requiredAnyKey)) {
-    const score = scoreObjectBySchema(directParsed, preferredKeys);
+  if (directParsed && hasAnyKey(directParsed.data, requiredAnyKey)) {
+    const score = scoreObjectBySchema(directParsed.data, preferredKeys);
     if (!requirePreferredKey || score > 0) {
       return {
         ok: true,
         strategy: 'direct',
-        data: directParsed,
+        data: directParsed.data,
         rawText,
+        ...(directParsed.repairedEscapesCount > 0
+          ? { repairedEscapesCount: directParsed.repairedEscapesCount }
+          : {}),
       };
     }
   }
@@ -376,6 +465,9 @@ export function extractJsonFromOutput(
           strategy: 'balanced-scan',
           data: balancedCandidate.data,
           rawText,
+          ...(balancedCandidate.repairedEscapesCount > 0
+            ? { repairedEscapesCount: balancedCandidate.repairedEscapesCount }
+            : {}),
         };
       }
     }
@@ -384,6 +476,9 @@ export function extractJsonFromOutput(
       strategy: 'code-fence',
       data: fenceCandidate.data,
       rawText,
+      ...(fenceCandidate.repairedEscapesCount > 0
+        ? { repairedEscapesCount: fenceCandidate.repairedEscapesCount }
+        : {}),
     };
   }
 
@@ -400,6 +495,9 @@ export function extractJsonFromOutput(
       strategy: 'balanced-scan',
       data: balancedCandidate.data,
       rawText,
+      ...(balancedCandidate.repairedEscapesCount > 0
+        ? { repairedEscapesCount: balancedCandidate.repairedEscapesCount }
+        : {}),
     };
   }
 
@@ -1179,9 +1277,18 @@ export function parseDesignReviewOutput(
     readNonEmptyString(
       data.final_design_markdown,
       data.finalDesignMarkdown,
+      data.final_design_summary,
+      data.finalDesignSummary,
       data.revised_sections_markdown,
       data.revisedSectionsMarkdown,
     ) || undefined;
+
+  const warnings: string[] = [];
+  if (extracted.repairedEscapesCount && extracted.repairedEscapesCount > 0) {
+    warnings.push(
+      `[JSON_ESCAPE_REPAIRED] Auto-repaired ${extracted.repairedEscapesCount} invalid JSON escape sequence(s) in model "${modelId}" output (e.g. Markdown \\|).`,
+    );
+  }
 
   return {
     modelId,
@@ -1196,8 +1303,9 @@ export function parseDesignReviewOutput(
     ...(finalDesignMarkdown ? { finalDesignMarkdown } : {}),
     extractStrategy: extracted.strategy,
     parseFallback: false,
+    ...(extracted.repairedEscapesCount ? { repairedEscapesCount: extracted.repairedEscapesCount } : {}),
     rawOutput,
-    warnings: [],
+    warnings,
   };
 }
 
@@ -1398,6 +1506,11 @@ export interface RenderDesignMarkdownContext {
   inputFilename?: string;
   failedModels?: FailedModelRun[];
   dirtyWriteWarning?: string;
+  /** Prior assumptions retained in `task.json` so JSON fallback never renders a misleading "no assumptions" banner. */
+  preservedAssumptions?: TaskAssumption[];
+  /** Baseline design spec (e.g. `03-design-v2.md`) auto-appended verbatim for lightweight `--role judge` runs. */
+  baselineDesignMarkdown?: string;
+  baselineSourceFilename?: string;
 }
 
 export function renderDesignReviewMarkdown(
@@ -1464,8 +1577,32 @@ export function renderDesignReviewMarkdown(
     lines.push('');
   }
 
-  // Top-pinned graded business assumptions (always at top of judge/delta, and shown when non-empty in critic)
-  if (merged.role === 'judge' || merged.role === 'delta' || merged.assumptions.length > 0) {
+  const allModelsFallback =
+    merged.models.length > 0 && merged.fallbackModels.length === merged.models.length;
+
+  // Top-pinned graded business assumptions: NEVER claim "无未确认假设" when JSON parsing fell back!
+  if (merged.rawFallbacks.length > 0 && merged.assumptions.length === 0) {
+    lines.push('## 置顶汇总：默认业务假设分级确认');
+    lines.push('');
+    lines.push(
+      '> ⚠️ **JSON 解析降级警告（`JSON_PARSE_FALLBACK`）**：模型输出未能提取为结构化 JSON，无法自动解析本轮默认假设与发现问题。请务必核对下方原始模型输出（或重跑本阶段评审），切勿误判为“无未确认假设”！',
+    );
+    lines.push('');
+    if (context.preservedAssumptions && context.preservedAssumptions.length > 0) {
+      lines.push(
+        '> 以下为 `task.json` 保留的上一阶段默认假设（仅供参考，最终结论请以人工核对下方原始输出为准）：',
+      );
+      lines.push('');
+      const preservedRendered = renderGradedAssumptionsSection(
+        context.preservedAssumptions,
+        context.taskId,
+      )
+        .replace(/^## 置顶汇总：默认业务假设分级确认\r?\n\r?\n/, '')
+        .trimEnd();
+      lines.push(preservedRendered);
+      lines.push('');
+    }
+  } else if (merged.role === 'judge' || merged.role === 'delta' || merged.assumptions.length > 0) {
     lines.push(renderGradedAssumptionsSection(merged.assumptions, context.taskId).trimEnd());
     lines.push('');
   }
@@ -1505,10 +1642,41 @@ export function renderDesignReviewMarkdown(
     lines.push('');
   }
 
+  // Lightweight Judge baseline auto-composition: append `03-design-v2.md` verbatim when Judge
+  // emitted structured rulings without duplicating the full baseline spec inside JSON.
+  const trimmedBaseline = context.baselineDesignMarkdown?.trim() ?? '';
+  if (
+    merged.role === 'judge' &&
+    !merged.fatalContradiction &&
+    merged.rawFallbacks.length === 0 &&
+    trimmedBaseline.length > 0
+  ) {
+    const judgeSpecLen = merged.finalDesignMarkdown?.trim().length ?? 0;
+    const judgeAlreadyDuplicatedBaseline =
+      judgeSpecLen > 0 && judgeSpecLen >= Math.floor(trimmedBaseline.length * 0.6);
+    if (!judgeAlreadyDuplicatedBaseline) {
+      const sourceLabel = context.baselineSourceFilename || context.inputFilename || '03-design-v2.md';
+      lines.push(`## 定稿设计基线（来自 \`${sourceLabel}\`）`);
+      lines.push('');
+      lines.push(
+        `> 本节由 \`council\` 自动无损拼合自 \`${sourceLabel}\`；若上方终审裁决、发现问题或 Phase B 工程约束与下方基线存在冲突，以上方终审裁决为准。`,
+      );
+      lines.push('');
+      lines.push(trimmedBaseline);
+      lines.push('');
+    }
+  }
+
   if (merged.role === 'judge' && !merged.fatalContradiction) {
     lines.push('## Phase B 干净会话交接口令');
     lines.push('');
-    lines.push('> 确认上方默认假设无误后，可直接在当前会话进入编码，或新开干净会话粘贴：');
+    if (allModelsFallback) {
+      lines.push(
+        '> ⚠️ **请先人工确认下方原始评审输出或重跑 `council review-design --role judge`**；确认无阻塞项后再继续编码或新开干净会话粘贴：',
+      );
+    } else {
+      lines.push('> 确认上方默认假设无误后，可直接在当前会话进入编码，或新开干净会话粘贴：');
+    }
     lines.push('```text');
     lines.push(`/saas-flow impl ${context.taskId}`);
     lines.push('```');
@@ -1567,6 +1735,13 @@ export function parseCodeReviewOutput(
     readNonEmptyString(data.summary) ||
     `模型 ${modelId} 完成多仓代码审查，共报告 ${findings.length} 项问题。`;
 
+  const warnings: string[] = [];
+  if (extracted.repairedEscapesCount && extracted.repairedEscapesCount > 0) {
+    warnings.push(
+      `[JSON_ESCAPE_REPAIRED] Auto-repaired ${extracted.repairedEscapesCount} invalid JSON escape sequence(s) in model "${modelId}" output.`,
+    );
+  }
+
   return {
     modelId,
     verdict,
@@ -1574,8 +1749,9 @@ export function parseCodeReviewOutput(
     findings,
     extractStrategy: extracted.strategy,
     parseFallback: false,
+    ...(extracted.repairedEscapesCount ? { repairedEscapesCount: extracted.repairedEscapesCount } : {}),
     rawOutput,
-    warnings: [],
+    warnings,
   };
 }
 

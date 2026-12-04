@@ -5,7 +5,7 @@ import type { AddressInfo } from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { unwrapAgyOutput } from '../src/adapters/agy.js';
+import { agyAdapter, inspectAgyStreamProgress, unwrapAgyOutput } from '../src/adapters/agy.js';
 import { executeReadOnlyToolCall } from '../src/adapters/api.js';
 import { parseClaudeOutput } from '../src/adapters/claude.js';
 import { parseCursorOutput } from '../src/adapters/cursor.js';
@@ -20,6 +20,8 @@ import {
 import { createDefaultConfig } from '../src/config.js';
 import { runCli } from '../src/index.js';
 import { cleanupAllChildProcesses, getTrackedChildPids } from '../src/process-cleanup.js';
+import { CODE_REVIEW_JSON_SCHEMA, DESIGN_JUDGE_JSON_SCHEMA } from '../src/schemas.js';
+import { readTaskTelemetry } from '../src/task.js';
 import { resolveWorkspace } from '../src/workspace.js';
 
 function runGit(cwd: string, args: string[]): string {
@@ -377,7 +379,18 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
 
     const agyLog = logs.find((l) => l.cli === 'agy')!;
     expect(agyLog.args).toEqual(
-      expect.arrayContaining(['-p', '--mode', 'plan', '--output-format', 'json', '--model', 'neon']),
+      expect.arrayContaining([
+        '-p',
+        '--mode',
+        'plan',
+        '--output-format',
+        'stream-json',
+        '--model',
+        'neon',
+        '--disable-slash-commands',
+        '--print-timeout',
+        '175s',
+      ]),
     );
     expect((agyLog.args as string[]).some((a) => a.includes('do not run any shell commands'))).toBe(
       true,
@@ -465,6 +478,202 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
         0,
       ),
     ).toThrow(/empty result/);
+  });
+
+  it('passes verified agy runtime flags (--agent auto-detect, --effort, --json-schema with cleanup, --add-dir), prefers structured_output, and surfaces deniedActions + timeout stream diagnostics', async () => {
+    const fakeHome = path.join(tmpRoot, 'agy-fake-home');
+    const externalRepo = path.join(tmpRoot, 'linked-fe-repo');
+    createCleanGitRepo(externalRepo, { 'package.json': '{"name":"fe"}' });
+
+    const workspace = {
+      mode: 'linked' as const,
+      rootDir: repoDir,
+      devFlowDir: path.join(repoDir, '.dev-flow'),
+      repos: [
+        { name: 'backend', path: repoDir, role: 'backend' as const, stack: 'python' as const },
+        { name: 'linked-fe', path: externalRepo, role: 'frontend' as const, stack: 'vue' as const },
+      ],
+    };
+
+    // 1. Without council-reviewer.md installed, `--agent` is omitted; with it installed, auto-detected!
+    const planWithoutAgent = agyAdapter.buildInvocation(
+      { adapter: 'agy', model: 'neon', effort: 'high' },
+      { promptFilePath: '/tmp/p.md', pointerPrompt: 'Read /tmp/p.md' },
+      { cwd: repoDir, workspace, timeoutMs: 120_000, jsonSchemaFilePath: '/tmp/s.json', userHome: fakeHome },
+    );
+    expect(planWithoutAgent.args).not.toContain('--agent');
+    expect(planWithoutAgent.args).toEqual(
+      expect.arrayContaining([
+        '--output-format',
+        'stream-json',
+        '--disable-slash-commands',
+        '--effort',
+        'high',
+        '--print-timeout',
+        '115s',
+        '--json-schema',
+        '/tmp/s.json',
+        '--add-dir',
+        path.resolve(externalRepo),
+      ]),
+    );
+    // Same-dir repoDir should NOT be duplicated in `--add-dir`
+    expect(planWithoutAgent.args.filter((a) => a === '--add-dir')).toHaveLength(1);
+
+    // Install global `~/.gemini/antigravity/agents/council-reviewer.md` -> auto-detected
+    const globalAgentsDir = path.join(fakeHome, '.gemini', 'antigravity', 'agents');
+    fs.mkdirSync(globalAgentsDir, { recursive: true });
+    fs.writeFileSync(path.join(globalAgentsDir, 'council-reviewer.md'), '---\nname: council-reviewer\n---\n', 'utf8');
+
+    const planWithAutoAgent = agyAdapter.buildInvocation(
+      { adapter: 'agy', model: 'neon' },
+      { promptFilePath: '/tmp/p.md', pointerPrompt: 'Read /tmp/p.md' },
+      { cwd: repoDir, workspace, userHome: fakeHome },
+    );
+    expect(planWithAutoAgent.args).toEqual(expect.arrayContaining(['--agent', 'council-reviewer']));
+
+    // Explicit `agent: false`, `disableSlashCommands: false`, `outputFormat: 'json'`, `useJsonSchema: false`
+    const planOverrides = agyAdapter.buildInvocation(
+      {
+        adapter: 'agy',
+        model: 'neon',
+        agent: false,
+        disableSlashCommands: false,
+        outputFormat: 'json',
+        useJsonSchema: false,
+      },
+      { promptFilePath: '/tmp/p.md', pointerPrompt: 'Read /tmp/p.md' },
+      { cwd: repoDir, jsonSchemaFilePath: '/tmp/s.json', userHome: fakeHome },
+    );
+    expect(planOverrides.args).not.toContain('--agent');
+    expect(planOverrides.args).not.toContain('--disable-slash-commands');
+    expect(planOverrides.args).not.toContain('--json-schema');
+    expect(planOverrides.args).toEqual(expect.arrayContaining(['--output-format', 'json']));
+
+    // 2. `unwrapAgyOutput` prefers non-empty `structured_output` over `response`, and rejects `TIMEOUT`
+    const structuredRes = unwrapAgyOutput(
+      JSON.stringify({
+        event: 'result',
+        result: {
+          status: 'SUCCESS',
+          response: 'prose wrapper that is not json',
+          structured_output: { verdict: 'approve', summary: 'from schema', findings: [] },
+          usage: { input_tokens: 1200, output_tokens: 300, total_tokens: 1500 },
+          num_turns: 2,
+          duration_seconds: 8.4,
+        },
+      }),
+      '',
+      0,
+    );
+    expect(JSON.parse(structuredRes.content).summary).toBe('from schema');
+    expect(structuredRes.usage?.totalTokens).toBe(1500);
+    expect(structuredRes.metadata?.numTurns).toBe(2);
+
+    expect(() =>
+      unwrapAgyOutput(
+        JSON.stringify({
+          event: 'result',
+          result: { status: 'TIMEOUT', error: 'print-timeout exceeded' },
+        }),
+        '',
+        1,
+      ),
+    ).toThrow(/\[agy:TIMEOUT\]/);
+
+    // 3. `inspectAgyStreamProgress` inspects partial stream-json NDJSON
+    const partialStream = [
+      JSON.stringify({ event: 'init', conversation_id: 'conv-1' }),
+      JSON.stringify({ event: 'step_update', step_update: { turn: 3, denied_actions: [{ action: 'command', display_name: 'Bash' }] } }),
+    ].join('\n');
+    const progressSummary = inspectAgyStreamProgress(partialStream);
+    expect(progressSummary.eventCount).toBe(2);
+    expect(progressSummary.turnCount).toBe(3);
+    expect(progressSummary.lastEvent).toBe('step_update');
+    expect(progressSummary.deniedActions).toEqual(['command:Bash']);
+
+    // 4. End-to-end `invokeModel` creates & cleans up `--json-schema` temp file, propagates `[AGY_DENIED_ACTIONS]` warning,
+    // and emits stream diagnostics on timeout
+    const schemaSeenPathFile = path.join(tmpRoot, 'schema-seen.txt');
+    installMockCliShim(
+      mockBinDir,
+      'agy',
+      `
+        import fs from 'node:fs';
+        const args = process.argv.slice(2);
+        const schemaIdx = args.indexOf('--json-schema');
+        const schemaPath = schemaIdx >= 0 ? args[schemaIdx + 1] : '';
+        if (schemaPath) {
+          fs.writeFileSync(${JSON.stringify(schemaSeenPathFile)}, JSON.stringify({
+            schemaPath,
+            exists: fs.existsSync(schemaPath),
+            parsed: JSON.parse(fs.readFileSync(schemaPath, 'utf8')),
+          }), 'utf8');
+        }
+        if (process.env.MOCK_STREAM_TIMEOUT === '1') {
+          process.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'c-timeout' }) + '\\n');
+          process.stdout.write(JSON.stringify({ event: 'step_update', step_update: { turn: 2 } }) + '\\n');
+          setTimeout(() => {}, 10000);
+        } else {
+          process.stdout.write(JSON.stringify({ event: 'init', conversation_id: 'c-ok' }) + '\\n');
+          process.stdout.write(JSON.stringify({
+            event: 'result',
+            result: {
+              conversation_id: 'c-ok',
+              status: 'SUCCESS',
+              structured_output: { verdict: 'approve', summary: 'clean', findings: [] },
+              denied_hints: ['command(git log) denied'],
+              num_turns: 2,
+              usage: { input_tokens: 100, output_tokens: 40, total_tokens: 140 },
+            },
+          }) + '\\n');
+        }
+      `,
+    );
+
+    const config = createDefaultConfig();
+    const env = { ...process.env, PATH: `${mockBinDir}${path.delimiter}${process.env.PATH ?? ''}` };
+
+    const okRes = await invokeModel({
+      modelId: 'agy-neon',
+      prompt: 'Review this code',
+      cwd: repoDir,
+      workspace,
+      config,
+      env,
+      userHome: fakeHome,
+      jsonSchema: CODE_REVIEW_JSON_SCHEMA,
+      maxRetries: 0,
+    });
+    expect(okRes.warnings.some((w) => w.includes('[AGY_DENIED_ACTIONS]') && w.includes('command(git log) denied'))).toBe(true);
+    expect(okRes.usage?.totalTokens).toBe(140);
+    expect(okRes.metadata?.numTurns).toBe(2);
+
+    const schemaRecord = JSON.parse(fs.readFileSync(schemaSeenPathFile, 'utf8')) as {
+      schemaPath: string;
+      exists: boolean;
+      parsed: { required?: string[] };
+    };
+    expect(schemaRecord.exists).toBe(true);
+    expect(schemaRecord.parsed.required).toEqual(expect.arrayContaining(['verdict', 'summary', 'findings']));
+    // Temp JSON schema file MUST be removed in `finally`
+    expect(fs.existsSync(schemaRecord.schemaPath)).toBe(false);
+
+    // Timeout case: stream diagnostics appended to error message
+    await expect(
+      invokeModel({
+        modelId: 'agy-neon',
+        prompt: 'Slow review',
+        cwd: repoDir,
+        workspace,
+        config,
+        env: { ...env, MOCK_STREAM_TIMEOUT: '1' },
+        userHome: fakeHome,
+        jsonSchema: DESIGN_JUDGE_JSON_SCHEMA,
+        timeoutSec: 0.45,
+        maxRetries: 0,
+      }),
+    ).rejects.toThrow(/stream diagnostics: events=2, turns=2, last=step_update/);
   });
 
   it('prevents recursive council invocation when DEV_COUNCIL_CHILD=1 is set', async () => {
@@ -2302,5 +2511,97 @@ describe('Milestone 4: 3-Repo (Vue + Python + Go) Core Workflow Commands End-to-
     expect(fs.existsSync(path.join(partialJson.cacheDir, 'agy-neon.json'))).toBe(true);
     expect(fs.existsSync(path.join(partialJson.cacheDir, 'agy-opus.json'))).toBe(true);
   });
+
+  it('persists .runs-telemetry.jsonl & enriched cache telemetry, auto-composes Judge baseline into 04-design-final.md, and surfaces stdout-only fast-gate diagnostics', async () => {
+    const startRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'start', 'telemetry-check', '--title', 'Telemetry Check', '--json']),
+    );
+    const { taskDir, workspace } = JSON.parse(startRes.stdout) as {
+      taskDir: string;
+      workspace: { rootDir: string };
+    };
+
+    // Write a realistic 03-design-v2.md baseline larger than Judge's short summary
+    const v2Baseline = [
+      '# 03-design-v2 — Telemetry Baseline',
+      '',
+      '## 1. 表结构变更',
+      'ALTER TABLE tenant_quotas ADD COLUMN active_limit INT NOT NULL DEFAULT 100;'.repeat(10),
+      '',
+      '## 2. 跨仓接口契约',
+      '- POST /api/v1/quotas/check (active_limit)',
+    ].join('\n');
+    fs.writeFileSync(path.join(taskDir, '03-design-v2.md'), v2Baseline, 'utf8');
+
+    // Run critic then judge -> judge auto-composes 03-design-v2.md verbatim + records telemetry
+    await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-design', 'telemetry-check', '--role', 'critic', '--json']),
+    );
+    const judgeRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-design', 'telemetry-check', '--role', 'judge', '--json']),
+    );
+    expect(judgeRes.error).toBeUndefined();
+    const judgeJson = JSON.parse(judgeRes.stdout) as {
+      outputPath: string;
+      runMetrics: Array<{ modelId: string; durationMs: number; usage?: { totalTokens?: number } }>;
+    };
+    expect(judgeJson.runMetrics).toHaveLength(1);
+    expect(judgeJson.runMetrics[0]?.modelId).toBe('agy-opus');
+    expect(judgeJson.runMetrics[0]?.usage?.totalTokens).toBe(1000);
+
+    const finalDesignContent = fs.readFileSync(judgeJson.outputPath, 'utf8');
+    expect(finalDesignContent).toContain('## 定稿设计基线（来自 `03-design-v2.md`）');
+    expect(finalDesignContent).toContain('ALTER TABLE tenant_quotas ADD COLUMN active_limit');
+
+    // Apply valid changes and run review-code with opus failing -> both succeeded and failed runs recorded in telemetry
+    applyValidMultiRepoChanges();
+    process.env.MOCK_COUNCIL_SCENARIO = 'opus-fails';
+    const partialCodeRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-code', 'telemetry-check', '--json']),
+    );
+    expect(partialCodeRes.error).toBeUndefined();
+    const partialCodeJson = JSON.parse(partialCodeRes.stdout) as { cacheDir: string };
+
+    const cachedNeon = JSON.parse(
+      fs.readFileSync(path.join(partialCodeJson.cacheDir, 'agy-neon.json'), 'utf8'),
+    ) as { promptChars?: number; contextChars?: number; usage?: { totalTokens?: number } };
+    expect(cachedNeon.promptChars).toBeGreaterThan(100);
+    expect(cachedNeon.contextChars).toBeGreaterThan(50);
+    expect(cachedNeon.usage?.totalTokens).toBe(1000);
+
+    const telemetry = readTaskTelemetry(workspace.rootDir, 'telemetry-check');
+    expect(telemetry.some((e) => e.command === 'review-design' && e.role === 'judge' && e.ok)).toBe(true);
+    expect(
+      telemetry.some(
+        (e) =>
+          e.command === 'review-code' &&
+          e.modelId === 'agy-neon' &&
+          e.ok &&
+          e.usage?.totalTokens === 1000,
+      ),
+    ).toBe(true);
+    expect(
+      telemetry.some((e) => e.command === 'review-code' && e.modelId === 'agy-opus' && !e.ok),
+    ).toBe(true);
+
+    // Custom fast gate writing ONLY to stdout (like ruff check) must surface in human CLI output!
+    fs.writeFileSync(
+      path.join(beRepo, '.dev-council.yaml'),
+      [
+        'gates:',
+        '  customGates:',
+        '    - name: mock-stdout-lint',
+        `      command: "${process.execPath.replaceAll('\\', '/')} -e \\"console.log('app/billing.py:18:1: F821 Undefined name stdout_only_err'); process.exit(1)\\""`,
+      ].join('\n'),
+      'utf8',
+    );
+    process.env.MOCK_COUNCIL_SCENARIO = 'happy';
+    const stdoutGateRes = await captureCliStdout(() =>
+      runCli(['node', 'council', 'review-code', 'telemetry-check']),
+    );
+    expect(stdoutGateRes.error).toBeInstanceOf(Error);
+    expect(stdoutGateRes.stdout).toContain('F821 Undefined name stdout_only_err');
+  });
 });
+
 
