@@ -347,29 +347,42 @@ function tryResolveModuleFromRepo<T>(repoPath: string, pkgName: string): T | nul
 }
 
 /**
- * Checks TypeScript syntax (single-file AST parse diagnostics only; never checks cross-file
- * imports or legacy type debt) using the official `typescript` package when available.
+ * Normalizes declaration file extensions (`.d.ts`, `.d.mts`, `.d.cts`) to non-declaration virtual
+ * filenames (`.ts`, `.mts`, `.cts`) because TypeScript 5.x `ts.transpileModule()` throws
+ * `Debug Failure. Output generation failed` when given a `.d.ts` filename (since `.d.ts` emits no JS).
  */
-export function checkTypeScriptSyntax(
-  source: string,
-  fileLabel: string,
-  repoPath: string,
-  lineOffset = 0,
-  isTsx = false,
-): string[] {
-  const ts = tryResolveModuleFromRepo<TypeScriptCompilerLike>(repoPath, 'typescript');
-  if (!ts || typeof ts.transpileModule !== 'function') {
-    return [];
-  }
+function normalizeTranspileFileName(fileName: string): string {
+  return fileName.replace(/\.d\.([cm]?ts)$/i, '.$1');
+}
 
-  const res = ts.transpileModule(source, {
-    fileName: isTsx ? `${fileLabel}.tsx` : `${fileLabel}.ts`,
-    reportDiagnostics: true,
-    compilerOptions: {
-      target: 99, // ESNext
-      ...(isTsx ? { jsx: 1 } : {}), // JsxEmit.Preserve = 1
-    },
-  });
+function collectTypeScriptSyntaxDiagnostics(
+  ts: TypeScriptCompilerLike,
+  source: string,
+  virtualFileName: string,
+  fileLabel: string,
+  options?: {
+    lineOffset?: number;
+    allowJs?: boolean;
+    isJsx?: boolean;
+  },
+): string[] {
+  const lineOffset = options?.lineOffset ?? 0;
+  let res: ReturnType<TypeScriptCompilerLike['transpileModule']>;
+  try {
+    res = ts.transpileModule(source, {
+      fileName: normalizeTranspileFileName(virtualFileName),
+      reportDiagnostics: true,
+      compilerOptions: {
+        target: 99, // ESNext
+        ...(options?.allowJs ? { allowJs: true } : {}),
+        ...(options?.isJsx ? { jsx: 1 } : {}), // JsxEmit.Preserve = 1
+      },
+    });
+  } catch (err) {
+    return [
+      `${fileLabel}:${1 + lineOffset}: TypeScript parser error (${err instanceof Error ? err.message : String(err)})`,
+    ];
+  }
 
   if (!res.diagnostics || res.diagnostics.length === 0) {
     return [];
@@ -388,6 +401,31 @@ export function checkTypeScriptSyntax(
           : diag.messageText.messageText;
     return `${fileLabel}:${line}: ${msg}`;
   });
+}
+
+/**
+ * Checks TypeScript syntax (single-file AST parse diagnostics only; never checks cross-file
+ * imports or legacy type debt) using the official `typescript` package when available.
+ */
+export function checkTypeScriptSyntax(
+  source: string,
+  fileLabel: string,
+  repoPath: string,
+  lineOffset = 0,
+  isTsx = false,
+): string[] {
+  const ts = tryResolveModuleFromRepo<TypeScriptCompilerLike>(repoPath, 'typescript');
+  if (!ts || typeof ts.transpileModule !== 'function') {
+    return [];
+  }
+
+  return collectTypeScriptSyntaxDiagnostics(
+    ts,
+    source,
+    isTsx ? `${fileLabel}.tsx` : `${fileLabel}.ts`,
+    fileLabel,
+    { lineOffset, isJsx: isTsx },
+  );
 }
 
 async function checkPlainJavaScriptSyntax(
@@ -983,30 +1021,12 @@ async function runTypeScriptGate(
 
     if (ts && typeof ts.transpileModule === 'function') {
       checkedCount += 1;
-      const res = ts.transpileModule(source, {
-        fileName: relFile,
-        reportDiagnostics: true,
-        compilerOptions: {
-          target: 99, // ESNext
+      allErrors.push(
+        ...collectTypeScriptSyntaxDiagnostics(ts, source, relFile, relFile, {
           allowJs: true,
-          ...(isJsx ? { jsx: 1 } : {}), // JsxEmit.Preserve
-        },
-      });
-      if (res.diagnostics && res.diagnostics.length > 0) {
-        for (const diag of res.diagnostics) {
-          const line =
-            diag.file && typeof diag.start === 'number'
-              ? diag.file.getLineAndCharacterOfPosition(diag.start).line + 1
-              : 1;
-          const msg =
-            typeof ts.flattenDiagnosticMessageText === 'function'
-              ? ts.flattenDiagnosticMessageText(diag.messageText, ' ')
-              : typeof diag.messageText === 'string'
-                ? diag.messageText
-                : diag.messageText.messageText;
-          allErrors.push(`${relFile}:${line}: ${msg}`);
-        }
-      }
+          isJsx,
+        }),
+      );
     } else if (isJs && !isJsx) {
       checkedCount += 1;
       const jsErrors = await checkPlainJavaScriptSyntax(source, relFile, timeoutMs);

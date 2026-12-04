@@ -13,17 +13,14 @@ import {
 import { canonicalizePath } from '../src/paths.js';
 import {
   ensureTask,
-  getTaskArtifactPath,
   listTasks,
   loadTask,
   readDecisions,
   sanitizeTaskId,
-  syncTaskArtifactsFromDisk,
   updateTask,
   writeDecisions,
 } from '../src/task.js';
 import {
-  applyTaskRepoScope,
   classifyRepo,
   ensureGitExclude,
   linkRepositories,
@@ -590,12 +587,13 @@ describe('Milestone 2: Smart Context Pack (Multi-Repo Diff Denoising, Sensitive 
     expect(pack.markdown).not.toContain('SUPER_SENSITIVE_OLD_KEY_LINE');
   });
 
-  it('P1: supports workspace.excludeRepos globs & repoOverrides in .dev-council.yaml, PHP/nested-Python stacks, task repo scoping, and disk artifact sync', () => {
+  it('P1: supports workspace.excludeRepos globs & repoOverrides in .dev-council.yaml and PHP stacks without nested-Python misclassification', () => {
     const parentDir = path.join(tmpRoot, 'bk-account-ws');
     const feRepo = path.join(parentDir, 'frontend');
     const beRepo = path.join(parentDir, 'backend');
     const copyRepo = path.join(parentDir, 'backend-copy');
     const portalRepo = path.join(parentDir, 'portal');
+    const reactToolsRepo = path.join(parentDir, 'react-app');
 
     createCleanGitRepo(feRepo, {
       'package.json': JSON.stringify({ name: 'frontend', dependencies: { vue: '^3.5.0' } }),
@@ -609,6 +607,10 @@ describe('Milestone 2: Smart Context Pack (Multi-Repo Diff Denoising, Sensitive 
     createCleanGitRepo(portalRepo, {
       'index.php': '<?php echo "hi";\n',
       'application/controllers/Home.php': '<?php class Home {}\n',
+      'scripts/requirements.txt': 'requests==2.32.0\n',
+    });
+    createCleanGitRepo(reactToolsRepo, {
+      'package.json': JSON.stringify({ name: 'react-app', dependencies: { react: '^19.0.0' } }),
       'scripts/requirements.txt': 'requests==2.32.0\n',
     });
 
@@ -633,35 +635,22 @@ describe('Milestone 2: Smart Context Pack (Multi-Repo Diff Denoising, Sensitive 
 
     const ws = resolveWorkspace(parentDir, { homeDir: councilHome });
     expect(ws.mode).toBe('parent-multi');
-    expect(ws.repos.map((r) => r.name)).toEqual(expect.arrayContaining(['frontend', 'backend', 'portal']));
+    expect(ws.repos.map((r) => r.name)).toEqual(
+      expect.arrayContaining(['frontend', 'backend', 'portal', 'react-app']),
+    );
     expect(ws.repos.map((r) => r.name)).not.toContain('backend-copy');
     expect(ws.excludedRepos).toEqual(['backend-copy']);
 
     const classifiedPortal = classifyRepo(portalRepo);
     expect(classifiedPortal.role).toBe('backend');
     expect(classifiedPortal.stack).toBe('php');
-    expect(classifiedPortal.detectedStacks).toEqual(expect.arrayContaining(['php', 'python']));
+    expect(classifiedPortal.detectedStacks).toEqual(['php']);
 
-    // Task-level repo scoping filters workspace cleanly and warns on unknown repo
-    const scoped = applyTaskRepoScope(ws, ['backend']);
-    expect(scoped.warnings).toEqual([]);
-    expect(scoped.workspace.repos.map((r) => r.name)).toEqual(['backend']);
-
-    const scopedWithMissing = applyTaskRepoScope(ws, ['backend', 'ghost-repo']);
-    expect(scopedWithMissing.workspace.repos.map((r) => r.name)).toEqual(['backend']);
-    expect(scopedWithMissing.warnings.some((w) => w.includes('ghost-repo'))).toBe(true);
-
-    // syncTaskArtifactsFromDisk backfills disk-authored `03-design-v2.md` into `task.json`
-    const manifest = ensureTask(ws, 'sync-test');
-    expect(manifest.artifacts.designV2).toBeUndefined();
-    fs.writeFileSync(
-      getTaskArtifactPath(ws.rootDir, manifest.id, '03-design-v2.md'),
-      '# Revised v2\n',
-      'utf8',
-    );
-    const synced = syncTaskArtifactsFromDisk(ws.rootDir, manifest.id);
-    expect(synced?.artifacts.designV2).toBe('03-design-v2.md');
-    expect(loadTask(ws.rootDir, manifest.id)?.artifacts.designV2).toBe('03-design-v2.md');
+    // A Node/React repo containing `scripts/requirements.txt` must NOT be misclassified as `backend (python)`
+    const classifiedReact = classifyRepo(reactToolsRepo);
+    expect(classifiedReact.role).toBe('repo');
+    expect(classifiedReact.stack).toBe('node');
+    expect(classifiedReact.detectedStacks).toEqual(['node']);
   });
 
   it('P1: tightens /secret/i to allow code files (with inline redaction), batches tracked diffs accurately, and expands SaaS risk tags', () => {
@@ -724,22 +713,40 @@ describe('Milestone 2: Smart Context Pack (Multi-Repo Diff Denoising, Sensitive 
     expect(renamedEntry?.status).toBe('renamed');
     expect(renamedEntry?.diff).toContain('+    return 2');
 
-    // Direct unit check on splitBatchedGitDiff
+    // Direct unit check on splitBatchedGitDiff including suffix collision (`foo.py` vs `dir b/foo.py`)
+    // with git's trailing `\t` on space paths and binary files lacking `---`/`+++` lines
     const sampleBatched = [
-      'diff --git a/a.py b/a.py',
-      '--- a/a.py',
-      '+++ b/a.py',
+      'diff --git a/foo.py b/foo.py',
+      '--- a/foo.py',
+      '+++ b/foo.py',
       '@@ -1 +1 @@',
-      '-old',
-      '+new',
+      '-root_old',
+      '+root_new',
+      'diff --git a/dir b/foo.py b/dir b/foo.py',
+      '--- a/dir b/foo.py\t',
+      '+++ b/dir b/foo.py\t',
+      '@@ -1 +1 @@',
+      '-nested_old',
+      '+nested_new',
+      'diff --git a/logo.bin b/logo.bin',
+      'Binary files a/logo.bin and b/logo.bin differ',
+      'diff --git a/dir b/logo.bin b/dir b/logo.bin',
+      'Binary files a/dir b/logo.bin and b/dir b/logo.bin differ',
       'diff --git a/b.py b/b.py',
       '--- a/b.py',
       '+++ /dev/null',
       '@@ -1 +0,0 @@',
       '-gone',
     ].join('\n');
-    const split = splitBatchedGitDiff(sampleBatched, new Set(['a.py', 'b.py']));
-    expect(split.get('a.py')).toContain('+new');
+    const split = splitBatchedGitDiff(
+      sampleBatched,
+      new Set(['foo.py', 'dir b/foo.py', 'logo.bin', 'dir b/logo.bin', 'b.py']),
+    );
+    expect(split.get('foo.py')).toContain('+root_new');
+    expect(split.get('foo.py')).not.toContain('+nested_new');
+    expect(split.get('dir b/foo.py')).toContain('+nested_new');
+    expect(split.get('logo.bin')).toContain('Binary files a/logo.bin');
+    expect(split.get('dir b/logo.bin')).toContain('Binary files a/dir b/logo.bin');
     expect(split.get('b.py')).toContain('-gone');
   });
 });

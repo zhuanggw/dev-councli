@@ -627,29 +627,50 @@ function computeFileSortScore(file: PackedDiffFile): number {
 
 const GIT_DIFF_BATCH_MAX_PATHS = 80;
 
+function stripGitHeaderTrailingTab(rawPath: string): string {
+  const withoutTab = rawPath.endsWith('\t') ? rawPath.slice(0, -1) : rawPath;
+  return normalizePosixPath(withoutTab);
+}
+
 function extractDiffBlockTargetPath(block: string, expectedPaths: ReadonlySet<string>): string | null {
   const lines = block.split(/\r?\n/);
   const header = lines[0] ?? '';
 
-  // Match against known expected paths first (handles spaces, binary files, empty files, and renames unambiguously)
-  if (header.startsWith('diff --git ')) {
-    for (const candidate of expectedPaths) {
-      if (header.endsWith(` b/${candidate}`) || header.endsWith(` "b/${candidate}"`)) {
-        return candidate;
-      }
-    }
-  }
-
-  for (let i = 1; i < Math.min(lines.length, 10); i += 1) {
+  // 1. Parse explicit unified diff metadata headers FIRST (stopping before hunk body `@@ `)
+  //    so paths with spaces or embedded ` b/` segments (e.g. `dir b/foo.py`) never collide with `foo.py`.
+  const maxHeaderLines = Math.min(lines.length, 12);
+  for (let i = 1; i < maxHeaderLines; i += 1) {
     const line = lines[i]!;
-    if (line.startsWith('+++ b/')) {
-      return normalizePosixPath(line.slice('+++ b/'.length));
+    if (line.startsWith('@@ ')) {
+      break;
     }
     if (line.startsWith('rename to ')) {
       return normalizePosixPath(line.slice('rename to '.length));
     }
+    if (line.startsWith('+++ b/')) {
+      return stripGitHeaderTrailingTab(line.slice('+++ b/'.length));
+    }
     if (line.startsWith('--- a/') && lines[i + 1] === '+++ /dev/null') {
-      return normalizePosixPath(line.slice('--- a/'.length));
+      return stripGitHeaderTrailingTab(line.slice('--- a/'.length));
+    }
+  }
+
+  // 2. Fallback for binary diffs, pure mode changes, or empty files that lack `---`/`+++` headers:
+  //    prefer exact `diff --git a/<p> b/<p>` match, then match longest candidate suffix first.
+  if (header.startsWith('diff --git ') && expectedPaths.size > 0) {
+    const sortedCandidates = Array.from(expectedPaths).sort((a, b) => b.length - a.length);
+    for (const candidate of sortedCandidates) {
+      if (
+        header === `diff --git a/${candidate} b/${candidate}` ||
+        header === `diff --git "a/${candidate}" "b/${candidate}"`
+      ) {
+        return candidate;
+      }
+    }
+    for (const candidate of sortedCandidates) {
+      if (header.endsWith(` b/${candidate}`) || header.endsWith(` "b/${candidate}"`)) {
+        return candidate;
+      }
     }
   }
 

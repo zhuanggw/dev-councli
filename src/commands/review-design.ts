@@ -18,7 +18,6 @@ import {
   loadTask,
   readDecisions,
   readTaskArtifact,
-  syncTaskArtifactsFromDisk,
   updateTask,
   writeTaskArtifact,
 } from '../task.js';
@@ -33,7 +32,7 @@ import {
   type TaskArtifactFilename,
   type TaskStage,
 } from '../types.js';
-import { applyTaskRepoScope, resolveWorkspace } from '../workspace.js';
+import { resolveWorkspace } from '../workspace.js';
 
 export interface ReviewDesignCliOptions {
   role?: string;
@@ -209,19 +208,15 @@ export function registerReviewDesignCommand(program: Command): void {
     .action(async (taskName: string, opts: ReviewDesignCliOptions) => {
       const role = parseDesignRole(opts.role);
       const timeoutSec = parseOptionalPositiveNumber(opts.timeout, '--timeout');
-      const baseWorkspace = resolveWorkspace(process.cwd(), { ensureExclude: true });
+      const workspace = resolveWorkspace(process.cwd(), { ensureExclude: true });
       const config = loadConfig();
 
-      const loadedManifest = loadTask(baseWorkspace.rootDir, taskName);
-      if (!loadedManifest) {
+      const manifest = loadTask(workspace.rootDir, taskName);
+      if (!manifest) {
         throw new Error(
-          `Task "${taskName}" not found under ${baseWorkspace.devFlowDir}. Run \`council start ${taskName}\` first.`,
+          `Task "${taskName}" not found under ${workspace.devFlowDir}. Run \`council start ${taskName}\` first.`,
         );
       }
-      const manifest =
-        syncTaskArtifactsFromDisk(baseWorkspace.rootDir, loadedManifest.id) ?? loadedManifest;
-      const scoped = applyTaskRepoScope(baseWorkspace, manifest.scopedRepos);
-      const workspace = scoped.workspace;
 
       // Default guard: Stage 2 fatal_contradiction halt blocks proceeding directly to judge/delta
       if (
@@ -278,10 +273,7 @@ export function registerReviewDesignCommand(program: Command): void {
       const succeededRuns: AdapterInvokeResult[] = [];
       let failedModels: FailedModelRun[] = [];
       let dirtyWriteWarning: string | undefined;
-      const runtimeWarnings: string[] = [
-        ...scoped.warnings,
-        ...(inputDoc.warning ? [inputDoc.warning] : []),
-      ];
+      const runtimeWarnings: string[] = inputDoc.warning ? [inputDoc.warning] : [];
       let retryHints: string[] = [];
 
       if (useParallel) {

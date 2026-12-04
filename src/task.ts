@@ -10,7 +10,6 @@ import {
   TASK_ARTIFACTS,
   type TaskAssumption,
   type TaskManifest,
-  type TaskRepoSnapshot,
   type TaskRunTelemetryEntry,
   type TaskStage,
   type WorkspaceInfo,
@@ -53,7 +52,6 @@ export function sanitizeTaskId(rawTaskName: string): string {
 export interface CreateTaskOptions {
   title?: string;
   description?: string;
-  scopedRepos?: string[];
 }
 
 /**
@@ -91,9 +89,6 @@ export function ensureTask(
       stack: r.stack,
       path: r.path,
     })),
-    ...(options?.scopedRepos && options.scopedRepos.length > 0
-      ? { scopedRepos: options.scopedRepos }
-      : {}),
     fatalContradiction: false,
     assumptions: [],
     artifacts: {},
@@ -137,8 +132,6 @@ export function updateTask(
     artifacts?: Record<string, string>;
     title?: string;
     description?: string;
-    repos?: TaskRepoSnapshot[];
-    scopedRepos?: string[] | null;
   },
 ): TaskManifest {
   const existing = loadTask(workspaceRoot, rawTaskName);
@@ -151,7 +144,6 @@ export function updateTask(
     ...(patch.title !== undefined ? { title: patch.title } : {}),
     ...(patch.description !== undefined ? { description: patch.description } : {}),
     ...(patch.stage !== undefined ? { stage: patch.stage } : {}),
-    ...(patch.repos !== undefined ? { repos: patch.repos } : {}),
     ...(patch.fatalContradiction !== undefined
       ? { fatalContradiction: patch.fatalContradiction }
       : {}),
@@ -169,51 +161,8 @@ export function updateTask(
     updated.fatalReason = patch.fatalReason;
   }
 
-  if (patch.scopedRepos === null) {
-    delete updated.scopedRepos;
-  } else if (patch.scopedRepos !== undefined) {
-    if (patch.scopedRepos.length > 0) {
-      updated.scopedRepos = patch.scopedRepos;
-    } else {
-      delete updated.scopedRepos;
-    }
-  }
-
   saveTask(workspaceRoot, updated);
   return updated;
-}
-
-/**
- * Discovers conventional task artifacts written directly on disk (for example `03-design-v2.md`
- * authored by an IDE agent) and backfills any missing entries into `task.json.artifacts`.
- * Call only from write commands so read-only commands (`status`, `doctor`) never mutate disk state.
- */
-export function syncTaskArtifactsFromDisk(
-  workspaceRoot: string,
-  rawTaskName: string,
-): TaskManifest | null {
-  const existing = loadTask(workspaceRoot, rawTaskName);
-  if (!existing) {
-    return null;
-  }
-  const missingArtifacts: Record<string, string> = {};
-  for (const [key, filename] of Object.entries(TASK_ARTIFACTS)) {
-    if (existing.artifacts[key]) continue;
-    const fullPath = getTaskArtifactPath(workspaceRoot, existing.id, filename);
-    if (fs.existsSync(fullPath)) {
-      try {
-        if (fs.statSync(fullPath).isFile() && fs.statSync(fullPath).size > 0) {
-          missingArtifacts[key] = filename;
-        }
-      } catch {
-        // Ignore stat error
-      }
-    }
-  }
-  if (Object.keys(missingArtifacts).length === 0) {
-    return existing;
-  }
-  return updateTask(workspaceRoot, existing.id, { artifacts: missingArtifacts });
 }
 
 export function getTaskArtifactPath(

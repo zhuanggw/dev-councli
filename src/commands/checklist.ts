@@ -8,12 +8,11 @@ import {
   ensureTask,
   loadEffectiveDesignSpec,
   readTaskArtifact,
-  syncTaskArtifactsFromDisk,
   updateTask,
   writeTaskArtifact,
 } from '../task.js';
 import { TASK_ARTIFACTS } from '../types.js';
-import { applyTaskRepoScope, resolveWorkspace } from '../workspace.js';
+import { resolveWorkspace } from '../workspace.js';
 
 export interface ChecklistCliOptions {
   ai?: boolean;
@@ -116,12 +115,9 @@ export function registerChecklistCommand(program: Command): void {
       const timeoutSec = parseOptionalPositiveNumber(opts.timeout, '--timeout');
       const useAi = Boolean(opts.ai) || Boolean(opts.model?.trim());
 
-      const baseWorkspace = resolveWorkspace(process.cwd(), { ensureExclude: true });
+      const workspace = resolveWorkspace(process.cwd(), { ensureExclude: true });
       const config = loadConfig();
-      const baseManifest = ensureTask(baseWorkspace, taskName);
-      const manifest = syncTaskArtifactsFromDisk(baseWorkspace.rootDir, baseManifest.id) ?? baseManifest;
-      const scoped = applyTaskRepoScope(baseWorkspace, manifest.scopedRepos);
-      const workspace = scoped.workspace;
+      const manifest = ensureTask(workspace, taskName);
       const wasDesignHalted =
         manifest.stage === 'design-halt' || Boolean(manifest.fatalContradiction);
 
@@ -147,7 +143,7 @@ export function registerChecklistCommand(program: Command): void {
 
       let finalMarkdown = skeleton.markdown;
       let modelIdUsed: string | null = null;
-      const warnings: string[] = [...scoped.warnings];
+      const warnings: string[] = [];
       if (wasDesignHalted) {
         warnings.push(
           `[DESIGN_HALT_ACTIVE] Task "${manifest.id}" still has an unresolved Stage 2 fatal_contradiction.`,

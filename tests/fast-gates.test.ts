@@ -299,20 +299,25 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
     expect(report.results.every((r) => r.status === 'passed' || r.status === 'skipped')).toBe(true);
   });
 
-  it('P1: runs built-in TS/JS syntax gate on standalone .ts/.tsx/.js files while honoring disableBuiltin', async () => {
+  it('P1: runs built-in TS/JS syntax gate on standalone .ts/.tsx/.d.ts/.js files while honoring disableBuiltin', async () => {
     const repoDir = path.join(tmpRoot, 'ts-standalone');
     createCleanGitRepo(repoDir, {
       'package.json': JSON.stringify({ name: 'ts-standalone' }),
       'src/legacy-broken.ts': 'export const oldBad = (;\n',
       'src/account-manage.ts': 'export function fetchQuota(id: string): string { return id; }\n',
+      'src/shims-vue.d.ts': 'declare module "*.vue" {\n  const component: unknown;\n  export default component;\n}\n',
       'tests/create.spec.ts': 'export const ok: number = 1;\n',
       'scripts/helper.cjs': 'const x = 1; module.exports = { x };\n',
     });
 
-    // Valid TS/CJS changes pass while untouched legacy-broken.ts is ignored
+    // Valid TS, .d.ts (ambient declarations), and CJS changes pass without crashing TS 5.x while untouched legacy-broken.ts is ignored
     fs.writeFileSync(
       path.join(repoDir, 'src/account-manage.ts'),
       'export function fetchQuota(id: string): string { return id.trim(); }\n',
+    );
+    fs.writeFileSync(
+      path.join(repoDir, 'src/shims-vue.d.ts'),
+      'declare module "*.vue" {\n  const component: unknown;\n  export default component;\n}\nexport const APP_VERSION: string;\n',
     );
     fs.writeFileSync(path.join(repoDir, 'scripts/helper.cjs'), 'const x = 2; module.exports = { x };\n');
 
@@ -321,7 +326,18 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
     expect(passReport.passed).toBe(true);
     const tsGate = passReport.results.find((r) => r.language === 'typescript');
     expect(tsGate?.status).toBe('passed');
-    expect(tsGate?.files).toEqual(expect.arrayContaining(['src/account-manage.ts', 'scripts/helper.cjs']));
+    expect(tsGate?.files).toEqual(
+      expect.arrayContaining(['src/account-manage.ts', 'src/shims-vue.d.ts', 'scripts/helper.cjs']),
+    );
+
+    // Broken .d.ts syntax is caught cleanly without crashing
+    fs.writeFileSync(path.join(repoDir, 'src/bad.d.ts'), 'export interface Broken { x: ; }\n');
+    const badDtsReport = await runFastGates(ws);
+    expect(badDtsReport.passed).toBe(false);
+    const failedDts = badDtsReport.results.find((r) => r.language === 'typescript');
+    expect(failedDts?.status).toBe('failed');
+    expect(failedDts?.stderr).toContain('bad.d.ts');
+    fs.rmSync(path.join(repoDir, 'src/bad.d.ts'));
 
     // Broken TS syntax fails cleanly
     fs.writeFileSync(path.join(repoDir, 'tests/create.spec.ts'), 'export function broken( { return 1; }\n');
@@ -422,9 +438,9 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
       const ws = resolveWorkspace(mixedRepo, { homeDir: councilHome });
       expect(ws.repos[0]?.role).toBe('backend');
       expect(ws.repos[0]?.stack).toBe('php');
-      expect(ws.repos[0]?.detectedStacks).toEqual(expect.arrayContaining(['php', 'python']));
+      expect(ws.repos[0]?.detectedStacks).toEqual(['php']);
 
-      // 1. Default ruff mode is errors-only (`--select E9,F63,F7,F82`) + php -l passes
+      // 1. Default ruff mode is errors-only (`--select E9,F63,F7,F82`) triggered by `.py` extension + php -l passes
       const defaultReport = await runFastGates(ws, { pythonTool: 'ruff' });
       expect(defaultReport.passed).toBe(true);
       const pyGate = defaultReport.results.find((r) => r.language === 'python');
