@@ -396,36 +396,12 @@ function hasPhpApplicationDir(repoRoot: string): boolean {
   }
 }
 
-function hasNestedPythonManifest(repoRoot: string): boolean {
-  let entries: fs.Dirent[];
-  try {
-    entries = fs.readdirSync(repoRoot, { withFileTypes: true });
-  } catch {
-    return false;
-  }
-  for (const entry of entries) {
-    if (entry.name.startsWith('.') || SKIPPED_SCAN_DIRS.has(entry.name)) continue;
-    if (!entry.isDirectory()) continue;
-    const childDir = path.join(repoRoot, entry.name);
-    // Do not inspect nested Git sub-repositories when classifying the enclosing repo
-    if (resolveGitDirs(childDir)) continue;
-    if (
-      fs.existsSync(path.join(childDir, 'pyproject.toml')) ||
-      fs.existsSync(path.join(childDir, 'requirements.txt'))
-    ) {
-      return true;
-    }
-  }
-  return false;
-}
-
 /**
- * Classifies a Git repository's SaaS role and primary tech stack based on project manifests:
+ * Classifies a Git repository's SaaS role and primary tech stack based on root project manifests:
  * - `go.mod` -> `go-service` (`go`)
  * - `pyproject.toml` / `requirements.txt` / `Pipfile` / `setup.py` -> `backend` (`python`)
  * - `package.json` containing `vue` / `@vue/*` / `nuxt` -> `frontend` (`vue`)
  * - `composer.json` / `index.php` / CodeIgniter `application/` -> `backend` (`php`)
- * - 1st-level nested Python manifests (e.g. `scripts/requirements.txt`) -> `python` in `detectedStacks`
  */
 export function classifyRepo(
   repoRoot: string,
@@ -439,7 +415,7 @@ export function classifyRepo(
   }
 
   const hasGo = fs.existsSync(path.join(canonicalRoot, 'go.mod'));
-  const hasRootPython =
+  const hasPython =
     fs.existsSync(path.join(canonicalRoot, 'pyproject.toml')) ||
     fs.existsSync(path.join(canonicalRoot, 'requirements.txt')) ||
     fs.existsSync(path.join(canonicalRoot, 'Pipfile')) ||
@@ -448,18 +424,15 @@ export function classifyRepo(
     fs.existsSync(path.join(canonicalRoot, 'composer.json')) ||
     fs.existsSync(path.join(canonicalRoot, 'index.php')) ||
     hasPhpApplicationDir(canonicalRoot);
-  const hasNestedPython = !hasRootPython && hasNestedPythonManifest(canonicalRoot);
-  const hasPython = hasRootPython || hasNestedPython;
   const pkg = readPackageJsonSafe(canonicalRoot);
   const hasVue = hasVueDependency(pkg);
   const hasNode = pkg !== null;
 
   const detectedStacks: TechStack[] = [];
   if (hasVue) detectedStacks.push('vue');
-  if (hasRootPython) detectedStacks.push('python');
+  if (hasPython) detectedStacks.push('python');
   if (hasGo) detectedStacks.push('go');
   if (hasPhp) detectedStacks.push('php');
-  if (hasNestedPython) detectedStacks.push('python');
   if (hasNode && !hasVue) detectedStacks.push('node');
   if (detectedStacks.length === 0) detectedStacks.push('other');
 
@@ -469,15 +442,14 @@ export function classifyRepo(
   if (roleOverride) {
     role = roleOverride;
     if (roleOverride === 'frontend' && hasVue) stack = 'vue';
-    else if (roleOverride === 'backend' && hasRootPython) stack = 'python';
-    else if (roleOverride === 'backend' && hasPhp) stack = 'php';
     else if (roleOverride === 'backend' && hasPython) stack = 'python';
+    else if (roleOverride === 'backend' && hasPhp) stack = 'php';
     else if (roleOverride === 'go-service' && hasGo) stack = 'go';
     else stack = detectedStacks[0]!;
-  } else if (hasGo && !hasRootPython && !hasVue && !hasPhp) {
+  } else if (hasGo && !hasPython && !hasVue && !hasPhp) {
     role = 'go-service';
     stack = 'go';
-  } else if (hasRootPython && !hasVue) {
+  } else if (hasPython && !hasVue) {
     role = 'backend';
     stack = 'python';
   } else if (hasVue) {
@@ -486,9 +458,6 @@ export function classifyRepo(
   } else if (hasPhp) {
     role = 'backend';
     stack = 'php';
-  } else if (hasNestedPython) {
-    role = 'backend';
-    stack = 'python';
   } else {
     role = 'repo';
     stack = hasNode ? 'node' : 'other';
@@ -915,69 +884,5 @@ export function resolveWorkspace(
     rootDir: canonicalCwd,
     devFlowDir: getDevFlowDir(canonicalCwd),
     repos: [],
-  };
-}
-
-/**
- * Applies optional task-level `scopedRepos` (from `council start --repos`) to a resolved workspace,
- * returning a scoped `WorkspaceInfo` without altering global workspace topology.
- */
-export function applyTaskRepoScope(
-  workspace: WorkspaceInfo,
-  scopedRepos?: string[],
-): { workspace: WorkspaceInfo; warnings: string[] } {
-  if (!scopedRepos || scopedRepos.length === 0) {
-    return { workspace, warnings: [] };
-  }
-
-  const normalizedTargets = Array.from(
-    new Set(scopedRepos.map((r) => r.trim()).filter(Boolean)),
-  );
-  if (normalizedTargets.length === 0) {
-    return { workspace, warnings: [] };
-  }
-
-  const matchesRepo = (repo: WorkspaceRepo, target: string): boolean => {
-    if (process.platform === 'win32') {
-      const lower = target.toLowerCase();
-      return repo.name.toLowerCase() === lower || repo.id.toLowerCase() === lower;
-    }
-    return repo.name === target || repo.id === target;
-  };
-
-  const matched: WorkspaceRepo[] = [];
-  const missing: string[] = [];
-
-  for (const target of normalizedTargets) {
-    const hit = workspace.repos.find((r) => matchesRepo(r, target));
-    if (hit) {
-      if (!matched.some((m) => m.id === hit.id)) {
-        matched.push(hit);
-      }
-    } else {
-      missing.push(target);
-    }
-  }
-
-  const warnings: string[] = [];
-  if (missing.length > 0) {
-    warnings.push(
-      `[TASK_SCOPE_MISSING_REPO] Task scopedRepos references repo(s) not currently in workspace: ${missing.join(', ')}.`,
-    );
-  }
-
-  if (matched.length === 0) {
-    warnings.push(
-      '[TASK_SCOPE_EMPTY] None of the task scopedRepos matched workspace repositories; falling back to full workspace scope.',
-    );
-    return { workspace, warnings };
-  }
-
-  return {
-    workspace: {
-      ...workspace,
-      repos: sortAndUniqueRepos(matched),
-    },
-    warnings,
   };
 }

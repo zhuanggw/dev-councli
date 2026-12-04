@@ -2681,13 +2681,14 @@ describe('Milestone 4: 3-Repo (Vue + Python + Go) Core Workflow Commands End-to-
     expect(stdoutGateRes.stdout).toContain('F821 Undefined name stdout_only_err');
   });
 
-  it('P1: supports council project --exclude, council start --repos scoping, design-aware cache fingerprinting, and clean delta fallback', async () => {
-    // 1. Add a sibling historical copy repo and exclude it via `council project --exclude *-copy`
+  it('P1: supports council project --exclude, design-aware cache fingerprinting, and clean delta fallback', async () => {
+    // 1. Add a sibling historical copy repo with dirty changes and exclude it via `council project --exclude *-copy`
     const copyRepo = path.join(multiRoot, 'py-api-copy');
     createCleanGitRepo(copyRepo, {
       'pyproject.toml': '[project]\nname = "py-api-copy"\n',
       'app/old.py': 'x = 1\n',
     });
+    fs.writeFileSync(path.join(copyRepo, 'app/old.py'), 'x = 2\n', 'utf8');
 
     const excludeRes = await captureCliStdout(() =>
       runCli(['node', 'council', 'project', '--exclude', '*-copy', '--json']),
@@ -2700,36 +2701,26 @@ describe('Milestone 4: 3-Repo (Vue + Python + Go) Core Workflow Commands End-to-
     expect(excludedProjectJson.repos.map((r) => r.name)).not.toContain('py-api-copy');
     expect(excludedProjectJson.excludedRepos).toEqual(['py-api-copy']);
 
-    // 2. Scope a task exclusively to `py-api` via `council start --repos py-api`
-    const scopedStart = await captureCliStdout(() =>
-      runCli(['node', 'council', 'start', 'scoped-task', '--repos', 'py-api', '--json']),
+    // 2. Start a task and verify excluded `py-api-copy` is omitted from task repos and checklist output
+    const p1Start = await captureCliStdout(() =>
+      runCli(['node', 'council', 'start', 'scoped-task', '--json']),
     );
-    expect(scopedStart.error).toBeUndefined();
-    const { taskDir: scopedTaskDir, task: scopedManifest } = JSON.parse(scopedStart.stdout) as {
+    expect(p1Start.error).toBeUndefined();
+    const { taskDir: scopedTaskDir, task: p1Manifest } = JSON.parse(p1Start.stdout) as {
       taskDir: string;
-      task: { scopedRepos?: string[]; repos: Array<{ name: string }> };
+      task: { repos: Array<{ name: string }> };
     };
-    expect(scopedManifest.scopedRepos).toEqual(['py-api']);
-    expect(scopedManifest.repos.map((r) => r.name)).toEqual(['py-api']);
+    expect(p1Manifest.repos.map((r) => r.name)).not.toContain('py-api-copy');
 
-    // Invalid repo name in `--repos` fails loudly
-    const badStart = await captureCliStdout(() =>
-      runCli(['node', 'council', 'start', 'bad-scope', '--repos', 'nonexistent-repo']),
-    );
-    expect(badStart.error).toBeInstanceOf(Error);
-    expect((badStart.error as Error).message).toMatch(/Invalid --repos/);
-
-    // 3. Modify files in ALL 3 repos, then run `checklist` on `scoped-task` -> ONLY `py-api` changes are packed!
     applyValidMultiRepoChanges();
-    const scopedChecklist = await captureCliStdout(() =>
+    const checklistRes = await captureCliStdout(() =>
       runCli(['node', 'council', 'checklist', 'scoped-task', '--json']),
     );
-    expect(scopedChecklist.error).toBeUndefined();
-    const scopedChecklistJson = JSON.parse(scopedChecklist.stdout) as { outputPath: string };
-    const scopedChecklistMd = fs.readFileSync(scopedChecklistJson.outputPath, 'utf8');
-    expect(scopedChecklistMd).toContain('py-api');
-    expect(scopedChecklistMd).not.toContain('web-console');
-    expect(scopedChecklistMd).not.toContain('go-billing');
+    expect(checklistRes.error).toBeUndefined();
+    const checklistJson = JSON.parse(checklistRes.stdout) as { outputPath: string };
+    const checklistMd = fs.readFileSync(checklistJson.outputPath, 'utf8');
+    expect(checklistMd).toContain('py-api');
+    expect(checklistMd).not.toContain('py-api-copy');
 
     // 4. `computeContextFingerprint` changes when design spec, decisions, or budget change
     const { computeContextFingerprint } = await import('../src/commands/review-code.js');

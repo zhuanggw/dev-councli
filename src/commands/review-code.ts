@@ -20,7 +20,6 @@ import {
   getCodeReviewRunsDir,
   loadEffectiveDesignSpec,
   readDecisions,
-  syncTaskArtifactsFromDisk,
   updateTask,
   writeTaskArtifact,
 } from '../task.js';
@@ -32,7 +31,7 @@ import {
   type ContextPack,
   type ParsedCodeReview,
 } from '../types.js';
-import { applyTaskRepoScope, resolveWorkspace } from '../workspace.js';
+import { resolveWorkspace } from '../workspace.js';
 
 export interface ReviewCodeCliOptions {
   only?: string;
@@ -197,12 +196,9 @@ export function registerReviewCodeCommand(program: Command): void {
       const budgetChars = parseOptionalPositiveInt(opts.budget, '--budget');
       const timeoutSec = parseOptionalPositiveNumber(opts.timeout, '--timeout');
 
-      const baseWorkspace = resolveWorkspace(process.cwd(), { ensureExclude: true });
+      const workspace = resolveWorkspace(process.cwd(), { ensureExclude: true });
       const config = loadConfig();
-      const baseManifest = ensureTask(baseWorkspace, taskName);
-      const manifest = syncTaskArtifactsFromDisk(baseWorkspace.rootDir, baseManifest.id) ?? baseManifest;
-      const scoped = applyTaskRepoScope(baseWorkspace, manifest.scopedRepos);
-      const workspace = scoped.workspace;
+      const manifest = ensureTask(workspace, taskName);
       const runsDir = getCodeReviewRunsDir(workspace.rootDir, manifest.id);
 
       const wasDesignHalted =
@@ -262,7 +258,7 @@ export function registerReviewCodeCommand(program: Command): void {
         if (!opts.only) {
           pruneCodeReviewRunsDir(runsDir, new Set());
         }
-        const emptyWarnings = [...scoped.warnings, ...(haltWarning ? [haltWarning] : [])];
+        const emptyWarnings = haltWarning ? [haltWarning] : [];
         const emptyMarkdown = [
           '# Stage 6 多仓代码双审共识报告（Code Review）',
           '',
@@ -515,7 +511,6 @@ export function registerReviewCodeCommand(program: Command): void {
 
       const merged = mergeCodeReviews(orderedReviews);
       const allWarnings = [
-        ...scoped.warnings,
         ...parallelReport.warnings,
         ...perModelRuntimeWarnings,
         ...cacheWarnings,

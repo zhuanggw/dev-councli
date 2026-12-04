@@ -175,8 +175,6 @@ export interface TaskManifest {
   workspaceMode: WorkspaceMode;
   workspaceRoot: string;
   repos: TaskRepoSnapshot[];
-  /** Optional explicit task-level repository scope set via `council start --repos`. */
-  scopedRepos?: string[];
   fatalContradiction: boolean;
   fatalReason?: string;
   assumptions: TaskAssumption[];
