@@ -804,6 +804,9 @@ function checkWorkspaceAndGitExcludes(params: {
     };
   }
 
+  const excludedRepos = workspace.excludedRepos ?? [];
+  const excludedSuffix =
+    excludedRepos.length > 0 ? `; excluded: ${excludedRepos.join(', ')}` : '';
   const missingExcludes = workspace.repos.filter((r) => !r.excludeConfigured);
   if (missingExcludes.length > 0 || brokenLinkedPaths.length > 0) {
     const parts: string[] = [];
@@ -819,7 +822,7 @@ function checkWorkspaceAndGitExcludes(params: {
       id: 'workspace',
       title: 'Workspace Multi-Repo & .git/info/exclude Status',
       status: 'warn',
-      summary: `Detected ${workspace.mode} workspace (${workspace.repos.length} repo(s)); ${parts.join('; ')}.`,
+      summary: `Detected ${workspace.mode} workspace (${workspace.repos.length} repo(s)${excludedSuffix}); ${parts.join('; ')}.`,
       remediation:
         'Run `council init` or `council start <task>` to configure `.git/info/exclude` automatically without touching `.gitignore`.',
       details: {
@@ -827,6 +830,7 @@ function checkWorkspaceAndGitExcludes(params: {
         rootDir: workspace.rootDir,
         devFlowDir: workspace.devFlowDir,
         ...(workspace.linkedGroupId ? { linkedGroupId: workspace.linkedGroupId } : {}),
+        ...(excludedRepos.length > 0 ? { excludedRepos } : {}),
         repos: reposView,
         brokenLinkedPaths,
       },
@@ -838,12 +842,13 @@ function checkWorkspaceAndGitExcludes(params: {
     id: 'workspace',
     title: 'Workspace Multi-Repo & .git/info/exclude Status',
     status: 'pass',
-    summary: `Detected ${workspace.mode} workspace (${workspace.repos.length} repo(s): ${rolesSummary}); .dev-flow/ excluded in all .git/info/exclude files.`,
+    summary: `Detected ${workspace.mode} workspace (${workspace.repos.length} repo(s): ${rolesSummary}${excludedSuffix}); .dev-flow/ excluded in all .git/info/exclude files.`,
     details: {
       mode: workspace.mode,
       rootDir: workspace.rootDir,
       devFlowDir: workspace.devFlowDir,
       ...(workspace.linkedGroupId ? { linkedGroupId: workspace.linkedGroupId } : {}),
+      ...(excludedRepos.length > 0 ? { excludedRepos } : {}),
       repos: reposView,
       brokenLinkedPaths: [],
     },

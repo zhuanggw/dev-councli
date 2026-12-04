@@ -8,6 +8,7 @@ import {
   classifyFileExclusion,
   detectRiskTags,
   redactInlineSecrets,
+  splitBatchedGitDiff,
 } from '../src/context-pack.js';
 import { canonicalizePath } from '../src/paths.js';
 import {
@@ -17,16 +18,20 @@ import {
   loadTask,
   readDecisions,
   sanitizeTaskId,
+  syncTaskArtifactsFromDisk,
   updateTask,
   writeDecisions,
 } from '../src/task.js';
 import {
+  applyTaskRepoScope,
+  classifyRepo,
   ensureGitExclude,
   linkRepositories,
   loadWorkspaceRegistry,
   resolveGitDirs,
   resolveWorkspace,
   unlinkRepositories,
+  updateProjectWorkspaceExcludes,
 } from '../src/workspace.js';
 
 function runGit(cwd: string, args: string[]): string {
@@ -583,6 +588,159 @@ describe('Milestone 2: Smart Context Pack (Multi-Repo Diff Denoising, Sensitive 
     expect(pack.stats.excludedSensitive).toBe(1);
     expect(pack.files.map((f) => f.path)).toEqual(['src/ok.ts']);
     expect(pack.markdown).not.toContain('SUPER_SENSITIVE_OLD_KEY_LINE');
+  });
+
+  it('P1: supports workspace.excludeRepos globs & repoOverrides in .dev-council.yaml, PHP/nested-Python stacks, task repo scoping, and disk artifact sync', () => {
+    const parentDir = path.join(tmpRoot, 'bk-account-ws');
+    const feRepo = path.join(parentDir, 'frontend');
+    const beRepo = path.join(parentDir, 'backend');
+    const copyRepo = path.join(parentDir, 'backend-copy');
+    const portalRepo = path.join(parentDir, 'portal');
+
+    createCleanGitRepo(feRepo, {
+      'package.json': JSON.stringify({ name: 'frontend', dependencies: { vue: '^3.5.0' } }),
+    });
+    createCleanGitRepo(beRepo, {
+      'requirements.txt': 'django==4.2\n',
+    });
+    createCleanGitRepo(copyRepo, {
+      'requirements.txt': 'django==4.2\n',
+    });
+    createCleanGitRepo(portalRepo, {
+      'index.php': '<?php echo "hi";\n',
+      'application/controllers/Home.php': '<?php class Home {}\n',
+      'scripts/requirements.txt': 'requests==2.32.0\n',
+    });
+
+    // Write existing gates config + repoOverrides, then update excludes via updateProjectWorkspaceExcludes
+    fs.writeFileSync(
+      path.join(parentDir, '.dev-council.yaml'),
+      [
+        'gates:',
+        '  pythonRuffMode: errors-only',
+        'workspace:',
+        '  repoOverrides:',
+        '    portal:',
+        '      role: backend',
+        '      stack: php',
+      ].join('\n'),
+      'utf8',
+    );
+    const updated = updateProjectWorkspaceExcludes(parentDir, { add: ['*-copy'] });
+    expect(updated.excludeRepos).toEqual(['*-copy']);
+    // Existing `gates` section must remain intact
+    expect(fs.readFileSync(updated.configPath, 'utf8')).toContain('pythonRuffMode: errors-only');
+
+    const ws = resolveWorkspace(parentDir, { homeDir: councilHome });
+    expect(ws.mode).toBe('parent-multi');
+    expect(ws.repos.map((r) => r.name)).toEqual(expect.arrayContaining(['frontend', 'backend', 'portal']));
+    expect(ws.repos.map((r) => r.name)).not.toContain('backend-copy');
+    expect(ws.excludedRepos).toEqual(['backend-copy']);
+
+    const classifiedPortal = classifyRepo(portalRepo);
+    expect(classifiedPortal.role).toBe('backend');
+    expect(classifiedPortal.stack).toBe('php');
+    expect(classifiedPortal.detectedStacks).toEqual(expect.arrayContaining(['php', 'python']));
+
+    // Task-level repo scoping filters workspace cleanly and warns on unknown repo
+    const scoped = applyTaskRepoScope(ws, ['backend']);
+    expect(scoped.warnings).toEqual([]);
+    expect(scoped.workspace.repos.map((r) => r.name)).toEqual(['backend']);
+
+    const scopedWithMissing = applyTaskRepoScope(ws, ['backend', 'ghost-repo']);
+    expect(scopedWithMissing.workspace.repos.map((r) => r.name)).toEqual(['backend']);
+    expect(scopedWithMissing.warnings.some((w) => w.includes('ghost-repo'))).toBe(true);
+
+    // syncTaskArtifactsFromDisk backfills disk-authored `03-design-v2.md` into `task.json`
+    const manifest = ensureTask(ws, 'sync-test');
+    expect(manifest.artifacts.designV2).toBeUndefined();
+    fs.writeFileSync(
+      getTaskArtifactPath(ws.rootDir, manifest.id, '03-design-v2.md'),
+      '# Revised v2\n',
+      'utf8',
+    );
+    const synced = syncTaskArtifactsFromDisk(ws.rootDir, manifest.id);
+    expect(synced?.artifacts.designV2).toBe('03-design-v2.md');
+    expect(loadTask(ws.rootDir, manifest.id)?.artifacts.designV2).toBe('03-design-v2.md');
+  });
+
+  it('P1: tightens /secret/i to allow code files (with inline redaction), batches tracked diffs accurately, and expands SaaS risk tags', () => {
+    // 1. Source code files containing `secret` are reviewable, while data/config/extensionless files remain hard-excluded
+    expect(classifyFileExclusion('app/secret_sanitizer.py')).toBeNull();
+    expect(classifyFileExclusion('src/utils/redact_secrets.ts')).toBeNull();
+    expect(classifyFileExclusion('src/components/SecretBadge.vue')).toBeNull();
+    expect(classifyFileExclusion('client_secret.json')).toBe('sensitive');
+    expect(classifyFileExclusion('client_secret.yaml')).toBe('sensitive');
+    expect(classifyFileExclusion('db_secret.toml')).toBe('sensitive');
+    expect(classifyFileExclusion('secret')).toBe('sensitive');
+    expect(classifyFileExclusion('secrets/helper.py')).toBe('sensitive');
+
+    // 2. Expanded AUTH/TENANT risk signals
+    expect(detectRiskTags('app/views.py', '+@login_exempt\n+def hook(req): pass')).toEqual(['AUTH/TENANT']);
+    expect(detectRiskTags('app/views.py', '+permission_classes = [IsAdmin]')).toEqual(['AUTH/TENANT']);
+    expect(detectRiskTags('app/quota.py', '+with transaction.atomic():\n+    qs.select_for_update()')).toEqual([
+      'AUTH/TENANT',
+    ]);
+    expect(detectRiskTags('app/apigw/sync.py', '+x = 1')).toEqual(['AUTH/TENANT']);
+    expect(detectRiskTags('app/lock.php', '+$db->query("SELECT GET_LOCK(\'k\', 5)");')).toEqual(['AUTH/TENANT']);
+
+    // 3. Multi-file tracked diffs (modified, deleted, renamed, path with space, and `secret_sanitizer.py`) batched cleanly
+    const repoDir = path.join(tmpRoot, 'batched-diff-repo');
+    createCleanGitRepo(repoDir, {
+      'app/secret_sanitizer.py': 'def mask(val: str) -> str:\n    return "***"\n',
+      'app/old name.py': 'x = 1\n',
+      'app/to_delete.py': 'gone = True\n',
+      'app/rename_src.py': 'def keep():\n    a = 10\n    b = 20\n    c = 30\n    return a + b + c\n',
+    });
+
+    fs.writeFileSync(
+      path.join(repoDir, 'app/secret_sanitizer.py'),
+      'TEST_KEY = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456"\ndef mask(val: str) -> str:\n    return "[MASKED]"\n',
+    );
+    fs.writeFileSync(path.join(repoDir, 'app/old name.py'), 'x = 2\n');
+    fs.rmSync(path.join(repoDir, 'app/to_delete.py'));
+    runGit(repoDir, ['mv', 'app/rename_src.py', 'app/rename_dst.py']);
+    fs.writeFileSync(
+      path.join(repoDir, 'app/rename_dst.py'),
+      'def keep():\n    a = 10\n    b = 20\n    c = 30\n    return 2\n',
+    );
+
+    const ws = resolveWorkspace(repoDir, { homeDir: councilHome });
+    const pack = buildContextPack(ws);
+
+    const sanitizerEntry = pack.files.find((f) => f.path === 'app/secret_sanitizer.py');
+    expect(sanitizerEntry).toBeDefined();
+    expect(sanitizerEntry!.diff).toContain('[REDACTED_SECRET_KEY]');
+    expect(sanitizerEntry!.diff).not.toContain('AbCdEfGhIjKlMnOpQrStUvWxYz');
+
+    const spaceEntry = pack.files.find((f) => f.path === 'app/old name.py');
+    expect(spaceEntry?.diff).toContain('+x = 2');
+
+    const deletedEntry = pack.files.find((f) => f.path === 'app/to_delete.py');
+    expect(deletedEntry?.status).toBe('deleted');
+    expect(deletedEntry?.diff).toContain('-gone = True');
+
+    const renamedEntry = pack.files.find((f) => f.path === 'app/rename_dst.py');
+    expect(renamedEntry?.status).toBe('renamed');
+    expect(renamedEntry?.diff).toContain('+    return 2');
+
+    // Direct unit check on splitBatchedGitDiff
+    const sampleBatched = [
+      'diff --git a/a.py b/a.py',
+      '--- a/a.py',
+      '+++ b/a.py',
+      '@@ -1 +1 @@',
+      '-old',
+      '+new',
+      'diff --git a/b.py b/b.py',
+      '--- a/b.py',
+      '+++ /dev/null',
+      '@@ -1 +0,0 @@',
+      '-gone',
+    ].join('\n');
+    const split = splitBatchedGitDiff(sampleBatched, new Set(['a.py', 'b.py']));
+    expect(split.get('a.py')).toContain('+new');
+    expect(split.get('b.py')).toContain('-gone');
   });
 });
 

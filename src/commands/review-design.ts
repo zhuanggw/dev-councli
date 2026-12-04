@@ -14,9 +14,11 @@ import { getDesignReviewJsonSchema } from '../schemas.js';
 import {
   appendTaskTelemetry,
   getTaskArtifactPath,
+  isFallbackCorruptedDesignArtifact,
   loadTask,
   readDecisions,
   readTaskArtifact,
+  syncTaskArtifactsFromDisk,
   updateTask,
   writeTaskArtifact,
 } from '../task.js';
@@ -31,7 +33,7 @@ import {
   type TaskArtifactFilename,
   type TaskStage,
 } from '../types.js';
-import { resolveWorkspace } from '../workspace.js';
+import { applyTaskRepoScope, resolveWorkspace } from '../workspace.js';
 
 export interface ReviewDesignCliOptions {
   role?: string;
@@ -72,7 +74,7 @@ function resolveInputDesignDoc(
   taskId: string,
   role: DesignReviewRole,
   explicitInput?: string,
-): { content: string; filename: string } {
+): { content: string; filename: string; warning?: string } {
   if (explicitInput?.trim()) {
     const rawInput = explicitInput.trim();
     const directPath = path.resolve(process.cwd(), rawInput);
@@ -107,11 +109,33 @@ function resolveInputDesignDoc(
         ? [TASK_ARTIFACTS.designV2, TASK_ARTIFACTS.designV1]
         : [TASK_ARTIFACTS.designFinal, TASK_ARTIFACTS.designV2, TASK_ARTIFACTS.designV1];
 
+  let corruptedFinalFallback: { content: string; filename: string } | null = null;
+
   for (const filename of candidateOrder) {
     const content = readTaskArtifact(workspaceRoot, taskId, filename);
     if (content !== null && content.trim().length > 0) {
-      return { content, filename };
+      if (
+        role === 'delta' &&
+        filename === TASK_ARTIFACTS.designFinal &&
+        isFallbackCorruptedDesignArtifact(content)
+      ) {
+        corruptedFinalFallback = { content, filename };
+        continue;
+      }
+      return {
+        content,
+        filename,
+        ...(corruptedFinalFallback
+          ? {
+              warning: `[SKIPPED_CORRUPTED_FINAL] Skipped JSON_PARSE_FALLBACK-corrupted ${TASK_ARTIFACTS.designFinal} and used clean ${filename} for --role delta.`,
+            }
+          : {}),
+      };
     }
+  }
+
+  if (corruptedFinalFallback) {
+    return corruptedFinalFallback;
   }
 
   throw new Error(
@@ -185,15 +209,19 @@ export function registerReviewDesignCommand(program: Command): void {
     .action(async (taskName: string, opts: ReviewDesignCliOptions) => {
       const role = parseDesignRole(opts.role);
       const timeoutSec = parseOptionalPositiveNumber(opts.timeout, '--timeout');
-      const workspace = resolveWorkspace(process.cwd(), { ensureExclude: true });
+      const baseWorkspace = resolveWorkspace(process.cwd(), { ensureExclude: true });
       const config = loadConfig();
 
-      const manifest = loadTask(workspace.rootDir, taskName);
-      if (!manifest) {
+      const loadedManifest = loadTask(baseWorkspace.rootDir, taskName);
+      if (!loadedManifest) {
         throw new Error(
-          `Task "${taskName}" not found under ${workspace.devFlowDir}. Run \`council start ${taskName}\` first.`,
+          `Task "${taskName}" not found under ${baseWorkspace.devFlowDir}. Run \`council start ${taskName}\` first.`,
         );
       }
+      const manifest =
+        syncTaskArtifactsFromDisk(baseWorkspace.rootDir, loadedManifest.id) ?? loadedManifest;
+      const scoped = applyTaskRepoScope(baseWorkspace, manifest.scopedRepos);
+      const workspace = scoped.workspace;
 
       // Default guard: Stage 2 fatal_contradiction halt blocks proceeding directly to judge/delta
       if (
@@ -213,8 +241,9 @@ export function registerReviewDesignCommand(program: Command): void {
 
       const inputDoc = resolveInputDesignDoc(workspace.rootDir, manifest.id, role, opts.input);
       const decisionsMarkdown = readDecisions(workspace.rootDir, manifest.id);
+      // Only full `judge` convergence needs `02-design-critic.md`; `--role delta` stays lightweight & focused on the delta section
       const criticMarkdown =
-        role !== 'critic'
+        role === 'judge'
           ? readTaskArtifact(workspace.rootDir, manifest.id, TASK_ARTIFACTS.designCritic)
           : null;
 
@@ -249,7 +278,10 @@ export function registerReviewDesignCommand(program: Command): void {
       const succeededRuns: AdapterInvokeResult[] = [];
       let failedModels: FailedModelRun[] = [];
       let dirtyWriteWarning: string | undefined;
-      const runtimeWarnings: string[] = [];
+      const runtimeWarnings: string[] = [
+        ...scoped.warnings,
+        ...(inputDoc.warning ? [inputDoc.warning] : []),
+      ];
       let retryHints: string[] = [];
 
       if (useParallel) {

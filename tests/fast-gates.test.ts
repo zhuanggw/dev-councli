@@ -298,4 +298,166 @@ describe('Milestone 2: Incremental Fast Gates (Changed-Files-Only, Legacy Debt I
     expect(report.results.length).toBeGreaterThanOrEqual(2);
     expect(report.results.every((r) => r.status === 'passed' || r.status === 'skipped')).toBe(true);
   });
+
+  it('P1: runs built-in TS/JS syntax gate on standalone .ts/.tsx/.js files while honoring disableBuiltin', async () => {
+    const repoDir = path.join(tmpRoot, 'ts-standalone');
+    createCleanGitRepo(repoDir, {
+      'package.json': JSON.stringify({ name: 'ts-standalone' }),
+      'src/legacy-broken.ts': 'export const oldBad = (;\n',
+      'src/account-manage.ts': 'export function fetchQuota(id: string): string { return id; }\n',
+      'tests/create.spec.ts': 'export const ok: number = 1;\n',
+      'scripts/helper.cjs': 'const x = 1; module.exports = { x };\n',
+    });
+
+    // Valid TS/CJS changes pass while untouched legacy-broken.ts is ignored
+    fs.writeFileSync(
+      path.join(repoDir, 'src/account-manage.ts'),
+      'export function fetchQuota(id: string): string { return id.trim(); }\n',
+    );
+    fs.writeFileSync(path.join(repoDir, 'scripts/helper.cjs'), 'const x = 2; module.exports = { x };\n');
+
+    const ws = resolveWorkspace(repoDir, { homeDir: councilHome });
+    const passReport = await runFastGates(ws);
+    expect(passReport.passed).toBe(true);
+    const tsGate = passReport.results.find((r) => r.language === 'typescript');
+    expect(tsGate?.status).toBe('passed');
+    expect(tsGate?.files).toEqual(expect.arrayContaining(['src/account-manage.ts', 'scripts/helper.cjs']));
+
+    // Broken TS syntax fails cleanly
+    fs.writeFileSync(path.join(repoDir, 'tests/create.spec.ts'), 'export function broken( { return 1; }\n');
+    const failReport = await runFastGates(ws);
+    expect(failReport.passed).toBe(false);
+    const failedTs = failReport.results.find((r) => r.language === 'typescript');
+    expect(failedTs?.status).toBe('failed');
+    expect(failedTs?.stderr).toContain('create.spec.ts');
+    expect(failedTs?.stderr).not.toContain('legacy-broken.ts');
+
+    // `disableBuiltin: [typescript]` skips standalone TS/JS gate
+    fs.writeFileSync(
+      path.join(repoDir, '.dev-council.yaml'),
+      'gates:\n  disableBuiltin:\n    - typescript\n',
+      'utf8',
+    );
+    const disabledReport = await runFastGates(ws);
+    expect(disabledReport.passed).toBe(true);
+    expect(disabledReport.results.find((r) => r.language === 'typescript')).toBeUndefined();
+  });
+
+  it('P1: runs Python ruff in errors-only mode by default (--select E9,F63,F7,F82) and supports opt-in full mode & PHP php -l gate', async () => {
+    const mockBin = path.join(tmpRoot, 'mock-gate-bin');
+    fs.mkdirSync(mockBin, { recursive: true });
+    const ruffLogPath = path.join(tmpRoot, 'ruff-args.jsonl');
+
+    const writeShim = (name: string, jsBody: string): void => {
+      const mjs = path.join(mockBin, `${name}-shim.mjs`);
+      fs.writeFileSync(mjs, jsBody, 'utf8');
+      if (process.platform === 'win32') {
+        fs.writeFileSync(
+          path.join(mockBin, `${name}.cmd`),
+          `@echo off\r\n"${process.execPath}" "${mjs}" %*\r\n`,
+          'utf8',
+        );
+      } else {
+        const sh = path.join(mockBin, name);
+        fs.writeFileSync(sh, `#!/bin/sh\nexec "${process.execPath}" "${mjs}" "$@"\n`, {
+          encoding: 'utf8',
+          mode: 0o755,
+        });
+        fs.chmodSync(sh, 0o755);
+      }
+    };
+
+    writeShim(
+      'ruff',
+      `
+        import fs from 'node:fs';
+        const args = process.argv.slice(2);
+        if (args[0] === '--version') {
+          process.stdout.write('ruff 0.9.0\\n');
+          process.exit(0);
+        }
+        fs.appendFileSync(${JSON.stringify(ruffLogPath)}, JSON.stringify(args) + '\\n', 'utf8');
+        process.exit(0);
+      `,
+    );
+
+    writeShim(
+      'php',
+      `
+        import fs from 'node:fs';
+        const args = process.argv.slice(2);
+        if (args[0] === '-v') {
+          process.stdout.write('PHP 8.2.0\\n');
+          process.exit(0);
+        }
+        if (args[0] === '-l' && args[1]) {
+          const content = fs.readFileSync(args[1], 'utf8');
+          if (content.includes('BROKEN_PHP_SYNTAX')) {
+            process.stdout.write('Parse error: syntax error in ' + args[1] + ' on line 2\\n');
+            process.exit(255);
+          }
+          process.stdout.write('No syntax errors detected in ' + args[1] + '\\n');
+          process.exit(0);
+        }
+      `,
+    );
+
+    const prevPath = process.env.PATH;
+    process.env.PATH = `${mockBin}${path.delimiter}${prevPath ?? ''}`;
+    try {
+      const mixedRepo = path.join(tmpRoot, 'portal-mixed');
+      createCleanGitRepo(mixedRepo, {
+        'index.php': '<?php echo "ok";\n',
+        'application/controllers/Ticket.php': '<?php class Ticket {}\n',
+        'scripts/requirements.txt': 'requests==2.32.0\n',
+        'scripts/sync.py': 'def run():\n    return 1\n',
+      });
+
+      fs.writeFileSync(path.join(mixedRepo, 'scripts/sync.py'), 'def run():\n    return 2\n');
+      fs.writeFileSync(
+        path.join(mixedRepo, 'application/controllers/Ticket.php'),
+        '<?php class Ticket { public function ok() { return 1; } }\n',
+      );
+
+      const ws = resolveWorkspace(mixedRepo, { homeDir: councilHome });
+      expect(ws.repos[0]?.role).toBe('backend');
+      expect(ws.repos[0]?.stack).toBe('php');
+      expect(ws.repos[0]?.detectedStacks).toEqual(expect.arrayContaining(['php', 'python']));
+
+      // 1. Default ruff mode is errors-only (`--select E9,F63,F7,F82`) + php -l passes
+      const defaultReport = await runFastGates(ws, { pythonTool: 'ruff' });
+      expect(defaultReport.passed).toBe(true);
+      const pyGate = defaultReport.results.find((r) => r.language === 'python');
+      expect(pyGate?.tool).toBe('ruff (errors-only)');
+      expect(pyGate?.command).toContain('--select E9,F63,F7,F82');
+      const phpGate = defaultReport.results.find((r) => r.language === 'php');
+      expect(phpGate?.status).toBe('passed');
+
+      // 2. Opt-in `.dev-council.yaml` `pythonRuffMode: full` + `pythonRuffArgs` omits `--select`
+      fs.writeFileSync(
+        path.join(mixedRepo, '.dev-council.yaml'),
+        'gates:\n  pythonRuffMode: full\n  pythonRuffArgs:\n    - "--ignore"\n    - "E501"\n',
+        'utf8',
+      );
+      const fullReport = await runFastGates(ws, { pythonTool: 'ruff' });
+      expect(fullReport.passed).toBe(true);
+      const fullPyGate = fullReport.results.find((r) => r.language === 'python');
+      expect(fullPyGate?.tool).toBe('ruff');
+      expect(fullPyGate?.command).not.toContain('E9,F63,F7,F82');
+      expect(fullPyGate?.command).toContain('--ignore E501');
+
+      // 3. Broken PHP syntax fails and captures stdout parse error
+      fs.writeFileSync(
+        path.join(mixedRepo, 'application/controllers/Ticket.php'),
+        '<?php\nBROKEN_PHP_SYNTAX\n',
+      );
+      const brokenPhpReport = await runFastGates(ws, { pythonTool: 'ruff' });
+      expect(brokenPhpReport.passed).toBe(false);
+      const failedPhp = brokenPhpReport.results.find((r) => r.language === 'php');
+      expect(failedPhp?.status).toBe('failed');
+      expect(failedPhp?.stdout).toContain('Parse error: syntax error');
+    } finally {
+      process.env.PATH = prevPath;
+    }
+  });
 });
