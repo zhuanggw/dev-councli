@@ -4,6 +4,7 @@ import {
   linkRepositories,
   resolveWorkspace,
   unlinkRepositories,
+  updateProjectWorkspaceExcludes,
   type LinkRepoInput,
 } from '../workspace.js';
 
@@ -12,6 +13,7 @@ const EXPLICIT_ROLE_PREFIXES: Record<string, RepoRole> = {
   vue: 'frontend',
   backend: 'backend',
   python: 'backend',
+  php: 'backend',
   go: 'go-service',
   'go-service': 'go-service',
   repo: 'repo',
@@ -30,6 +32,18 @@ function parsePositionalLinkArg(rawArg: string): LinkRepoInput {
   return { path: rawArg };
 }
 
+function parsePatternList(rawValues?: string[]): string[] {
+  if (!rawValues || rawValues.length === 0) return [];
+  const items: string[] = [];
+  for (const raw of rawValues) {
+    for (const part of raw.split(',')) {
+      const trimmed = part.trim();
+      if (trimmed) items.push(trimmed);
+    }
+  }
+  return Array.from(new Set(items));
+}
+
 function printWorkspaceSummary(workspace: WorkspaceInfo): void {
   process.stdout.write(`Workspace Mode: ${workspace.mode}\n`);
   process.stdout.write(`Primary Root:   ${workspace.rootDir}\n`);
@@ -40,14 +54,19 @@ function printWorkspaceSummary(workspace: WorkspaceInfo): void {
 
   if (workspace.repos.length === 0) {
     process.stdout.write('Repositories:   (none detected)\n');
-    return;
+  } else {
+    process.stdout.write(`Repositories (${workspace.repos.length}):\n`);
+    for (const repo of workspace.repos) {
+      const excludeStatus = repo.excludeConfigured ? '.git/info/exclude ok' : 'exclude missing';
+      process.stdout.write(
+        `  - [${repo.role.padEnd(10)}] ${repo.name} (${repo.stack}) -> ${repo.path} (${excludeStatus})\n`,
+      );
+    }
   }
 
-  process.stdout.write(`Repositories (${workspace.repos.length}):\n`);
-  for (const repo of workspace.repos) {
-    const excludeStatus = repo.excludeConfigured ? '.git/info/exclude ok' : 'exclude missing';
+  if (workspace.excludedRepos && workspace.excludedRepos.length > 0) {
     process.stdout.write(
-      `  - [${repo.role.padEnd(10)}] ${repo.name} (${repo.stack}) -> ${repo.path} (${excludeStatus})\n`,
+      `Excluded Repos (${workspace.excludedRepos.length}): ${workspace.excludedRepos.join(', ')}\n`,
     );
   }
 }
@@ -62,13 +81,19 @@ export interface LinkCliOptions {
   json?: boolean;
 }
 
+export interface ProjectCliOptions {
+  exclude?: string[];
+  unexclude?: string[];
+  json?: boolean;
+}
+
 export function registerLinkCommands(program: Command): void {
   program
     .command('link')
     .description('Bind scattered multi-repo paths permanently and configure .git/info/exclude')
     .argument('[paths...]', 'Repository paths (or role=path, e.g. frontend=../web)')
     .option('--frontend <path>', 'Explicitly bind a frontend (Vue) repository path')
-    .option('--backend <path>', 'Explicitly bind a backend (Python) repository path')
+    .option('--backend <path>', 'Explicitly bind a backend (Python/PHP) repository path')
     .option('--go <path>', 'Explicitly bind a Go service repository path')
     .option('-n, --name <name>', 'Optional project group display name')
     .option('--unlink', 'Remove specified repository paths from the current linked workspace', false)
@@ -132,13 +157,44 @@ export function registerLinkCommands(program: Command): void {
 
   program
     .command('project')
-    .description('Inspect detected single/multi-repo workspace layout and repository roles')
+    .description('Inspect detected single/multi-repo workspace layout and manage workspace repo excludes')
+    .option(
+      '--exclude <patterns...>',
+      'Persist repository directory names or globs (e.g. repo-copy, *-copy) into .dev-council.yaml workspace.excludeRepos',
+    )
+    .option(
+      '--unexclude <patterns...>',
+      'Remove patterns from .dev-council.yaml workspace.excludeRepos',
+    )
     .option('--json', 'Output machine-readable JSON', false)
-    .action((opts: { json?: boolean }) => {
-      const workspace = resolveWorkspace(process.cwd(), { ensureExclude: true });
+    .action((opts: ProjectCliOptions) => {
+      const cwd = process.cwd();
+      const addPatterns = parsePatternList(opts.exclude);
+      const removePatterns = parsePatternList(opts.unexclude);
+
+      let updatedConfigPath: string | null = null;
+      if (addPatterns.length > 0 || removePatterns.length > 0) {
+        const current = resolveWorkspace(cwd, { ensureExclude: false });
+        const updated = updateProjectWorkspaceExcludes(current.rootDir, {
+          add: addPatterns,
+          remove: removePatterns,
+        });
+        updatedConfigPath = updated.configPath;
+      }
+
+      const workspace = resolveWorkspace(cwd, { ensureExclude: true });
       if (opts.json) {
-        process.stdout.write(`${JSON.stringify(workspace, null, 2)}\n`);
+        process.stdout.write(
+          `${JSON.stringify(
+            updatedConfigPath ? { ...workspace, configPath: updatedConfigPath } : workspace,
+            null,
+            2,
+          )}\n`,
+        );
         return;
+      }
+      if (updatedConfigPath) {
+        process.stdout.write(`Updated workspace.excludeRepos in ${updatedConfigPath}\n`);
       }
       printWorkspaceSummary(workspace);
     });

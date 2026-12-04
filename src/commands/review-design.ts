@@ -14,6 +14,7 @@ import { getDesignReviewJsonSchema } from '../schemas.js';
 import {
   appendTaskTelemetry,
   getTaskArtifactPath,
+  isFallbackCorruptedDesignArtifact,
   loadTask,
   readDecisions,
   readTaskArtifact,
@@ -72,7 +73,7 @@ function resolveInputDesignDoc(
   taskId: string,
   role: DesignReviewRole,
   explicitInput?: string,
-): { content: string; filename: string } {
+): { content: string; filename: string; warning?: string } {
   if (explicitInput?.trim()) {
     const rawInput = explicitInput.trim();
     const directPath = path.resolve(process.cwd(), rawInput);
@@ -107,11 +108,33 @@ function resolveInputDesignDoc(
         ? [TASK_ARTIFACTS.designV2, TASK_ARTIFACTS.designV1]
         : [TASK_ARTIFACTS.designFinal, TASK_ARTIFACTS.designV2, TASK_ARTIFACTS.designV1];
 
+  let corruptedFinalFallback: { content: string; filename: string } | null = null;
+
   for (const filename of candidateOrder) {
     const content = readTaskArtifact(workspaceRoot, taskId, filename);
     if (content !== null && content.trim().length > 0) {
-      return { content, filename };
+      if (
+        role === 'delta' &&
+        filename === TASK_ARTIFACTS.designFinal &&
+        isFallbackCorruptedDesignArtifact(content)
+      ) {
+        corruptedFinalFallback = { content, filename };
+        continue;
+      }
+      return {
+        content,
+        filename,
+        ...(corruptedFinalFallback
+          ? {
+              warning: `[SKIPPED_CORRUPTED_FINAL] Skipped JSON_PARSE_FALLBACK-corrupted ${TASK_ARTIFACTS.designFinal} and used clean ${filename} for --role delta.`,
+            }
+          : {}),
+      };
     }
+  }
+
+  if (corruptedFinalFallback) {
+    return corruptedFinalFallback;
   }
 
   throw new Error(
@@ -213,8 +236,9 @@ export function registerReviewDesignCommand(program: Command): void {
 
       const inputDoc = resolveInputDesignDoc(workspace.rootDir, manifest.id, role, opts.input);
       const decisionsMarkdown = readDecisions(workspace.rootDir, manifest.id);
+      // Only full `judge` convergence needs `02-design-critic.md`; `--role delta` stays lightweight & focused on the delta section
       const criticMarkdown =
-        role !== 'critic'
+        role === 'judge'
           ? readTaskArtifact(workspace.rootDir, manifest.id, TASK_ARTIFACTS.designCritic)
           : null;
 
@@ -249,7 +273,7 @@ export function registerReviewDesignCommand(program: Command): void {
       const succeededRuns: AdapterInvokeResult[] = [];
       let failedModels: FailedModelRun[] = [];
       let dirtyWriteWarning: string | undefined;
-      const runtimeWarnings: string[] = [];
+      const runtimeWarnings: string[] = inputDoc.warning ? [inputDoc.warning] : [];
       let retryHints: string[] = [];
 
       if (useParallel) {

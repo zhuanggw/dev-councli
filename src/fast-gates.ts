@@ -5,6 +5,7 @@ import { createRequire } from 'node:module';
 import os from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
+import { resolveSpawnTarget } from './adapters/index.js';
 import {
   classifyFileExclusion,
   isGeneratedFilename,
@@ -19,6 +20,7 @@ import type {
   GateLanguage,
   GateResult,
   ProjectGatesConfig,
+  PythonRuffMode,
   WorkspaceInfo,
   WorkspaceRepo,
 } from './types.js';
@@ -26,6 +28,7 @@ import type {
 const DEFAULT_GATE_TIMEOUT_SEC = 30;
 const MAX_CAPTURED_OUTPUT_CHARS = 256 * 1024;
 const PROJECT_CONFIG_FILENAMES = ['.dev-council.yaml', '.dev-council.yml'];
+const RUFF_ERRORS_ONLY_SELECT = 'E9,F63,F7,F82';
 
 const VOID_HTML_TAGS = new Set([
   'area',
@@ -91,10 +94,17 @@ function runSubprocessAsync(
     let timedOut = false;
     let settled = false;
 
-    const child = spawn(command, args, {
+    const childEnv: NodeJS.ProcessEnv = { ...process.env, ...(options.env ?? {}) };
+    const useShell = options.shell ?? false;
+    const target = useShell
+      ? { file: command, args, windowsVerbatimArguments: false }
+      : resolveSpawnTarget(command, args, options.cwd, childEnv);
+
+    const child = spawn(target.file, target.args, {
       cwd: options.cwd,
-      shell: options.shell ?? false,
-      env: { ...process.env, ...(options.env ?? {}) },
+      shell: useShell,
+      windowsVerbatimArguments: target.windowsVerbatimArguments,
+      env: childEnv,
       detached: process.platform !== 'win32',
       windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -164,18 +174,33 @@ function runSubprocessAsync(
   });
 }
 
-function commandExists(command: string, args: string[], cwd: string): boolean {
+function commandExists(
+  command: string,
+  args: string[],
+  cwd: string,
+  probeCache?: Map<string, boolean>,
+): boolean {
+  const isPathQualified = command.includes('/') || command.includes('\\');
+  const cacheKey = `${isPathQualified ? path.resolve(cwd, command) : command}\0${args.join('\0')}`;
+  if (probeCache?.has(cacheKey)) {
+    return probeCache.get(cacheKey)!;
+  }
+  let ok = false;
   try {
-    const res = spawnSync(command, args, {
+    const target = resolveSpawnTarget(command, args, cwd, process.env);
+    const res = spawnSync(target.file, target.args, {
       cwd,
       stdio: 'ignore',
       windowsHide: true,
+      windowsVerbatimArguments: target.windowsVerbatimArguments,
       timeout: 5000,
     });
-    return !res.error && res.status === 0;
+    ok = !res.error && res.status === 0;
   } catch {
-    return false;
+    ok = false;
   }
+  probeCache?.set(cacheKey, ok);
+  return ok;
 }
 
 function isRegularFile(absPath: string): boolean {
@@ -196,7 +221,10 @@ function findLocalBinary(repoPath: string, candidates: string[]): string | null 
   return null;
 }
 
-function resolvePythonExecutable(repoPath: string): string | null {
+function resolvePythonExecutable(
+  repoPath: string,
+  probeCache?: Map<string, boolean>,
+): string | null {
   const local = findLocalBinary(repoPath, [
     '.venv/bin/python',
     '.venv/bin/python3',
@@ -204,28 +232,31 @@ function resolvePythonExecutable(repoPath: string): string | null {
     'venv/bin/python',
     'venv/Scripts/python.exe',
   ]);
-  if (local && commandExists(local, PYTHON_VERSION_CHECK_ARGS, repoPath)) {
+  if (local && commandExists(local, PYTHON_VERSION_CHECK_ARGS, repoPath, probeCache)) {
     return local;
   }
   for (const bin of ['python3', 'python']) {
-    if (commandExists(bin, PYTHON_VERSION_CHECK_ARGS, repoPath)) {
+    if (commandExists(bin, PYTHON_VERSION_CHECK_ARGS, repoPath, probeCache)) {
       return bin;
     }
   }
   return null;
 }
 
-function resolveRuffExecutable(repoPath: string): string | null {
+function resolveRuffExecutable(
+  repoPath: string,
+  probeCache?: Map<string, boolean>,
+): string | null {
   const local = findLocalBinary(repoPath, [
     '.venv/bin/ruff',
     '.venv/Scripts/ruff.exe',
     'venv/bin/ruff',
     'venv/Scripts/ruff.exe',
   ]);
-  if (local && commandExists(local, ['--version'], repoPath)) {
+  if (local && commandExists(local, ['--version'], repoPath, probeCache)) {
     return local;
   }
-  if (commandExists('ruff', ['--version'], repoPath)) {
+  if (commandExists('ruff', ['--version'], repoPath, probeCache)) {
     return 'ruff';
   }
   return null;
@@ -243,6 +274,14 @@ export function loadProjectGatesConfig(dirPath: string): ProjectGatesConfig {
         gates?: ProjectGatesConfig;
       } | null;
       if (parsed && typeof parsed === 'object' && parsed.gates && typeof parsed.gates === 'object') {
+        const rawRuffMode = parsed.gates.pythonRuffMode;
+        const pythonRuffMode: PythonRuffMode | undefined =
+          rawRuffMode === 'errors-only' || rawRuffMode === 'full' ? rawRuffMode : undefined;
+        const pythonRuffArgs = Array.isArray(parsed.gates.pythonRuffArgs)
+          ? parsed.gates.pythonRuffArgs.filter(
+              (item): item is string => typeof item === 'string' && item.trim().length > 0,
+            )
+          : undefined;
         return {
           disableBuiltin: Array.isArray(parsed.gates.disableBuiltin)
             ? parsed.gates.disableBuiltin
@@ -253,6 +292,8 @@ export function loadProjectGatesConfig(dirPath: string): ProjectGatesConfig {
                   Boolean(g && typeof g.name === 'string' && typeof g.command === 'string'),
               )
             : [],
+          ...(pythonRuffMode ? { pythonRuffMode } : {}),
+          ...(pythonRuffArgs && pythonRuffArgs.length > 0 ? { pythonRuffArgs } : {}),
         };
       }
     } catch {
@@ -316,29 +357,42 @@ function tryResolveModuleFromRepo<T>(repoPath: string, pkgName: string): T | nul
 }
 
 /**
- * Checks TypeScript syntax (single-file AST parse diagnostics only; never checks cross-file
- * imports or legacy type debt) using the official `typescript` package when available.
+ * Normalizes declaration file extensions (`.d.ts`, `.d.mts`, `.d.cts`) to non-declaration virtual
+ * filenames (`.ts`, `.mts`, `.cts`) because TypeScript 5.x `ts.transpileModule()` throws
+ * `Debug Failure. Output generation failed` when given a `.d.ts` filename (since `.d.ts` emits no JS).
  */
-export function checkTypeScriptSyntax(
-  source: string,
-  fileLabel: string,
-  repoPath: string,
-  lineOffset = 0,
-  isTsx = false,
-): string[] {
-  const ts = tryResolveModuleFromRepo<TypeScriptCompilerLike>(repoPath, 'typescript');
-  if (!ts || typeof ts.transpileModule !== 'function') {
-    return [];
-  }
+function normalizeTranspileFileName(fileName: string): string {
+  return fileName.replace(/\.d\.([cm]?ts)$/i, '.$1');
+}
 
-  const res = ts.transpileModule(source, {
-    fileName: isTsx ? `${fileLabel}.tsx` : `${fileLabel}.ts`,
-    reportDiagnostics: true,
-    compilerOptions: {
-      target: 99, // ESNext
-      ...(isTsx ? { jsx: 1 } : {}), // JsxEmit.Preserve = 1
-    },
-  });
+function collectTypeScriptSyntaxDiagnostics(
+  ts: TypeScriptCompilerLike,
+  source: string,
+  virtualFileName: string,
+  fileLabel: string,
+  options?: {
+    lineOffset?: number;
+    allowJs?: boolean;
+    isJsx?: boolean;
+  },
+): string[] {
+  const lineOffset = options?.lineOffset ?? 0;
+  let res: ReturnType<TypeScriptCompilerLike['transpileModule']>;
+  try {
+    res = ts.transpileModule(source, {
+      fileName: normalizeTranspileFileName(virtualFileName),
+      reportDiagnostics: true,
+      compilerOptions: {
+        target: 99, // ESNext
+        ...(options?.allowJs ? { allowJs: true } : {}),
+        ...(options?.isJsx ? { jsx: 1 } : {}), // JsxEmit.Preserve = 1
+      },
+    });
+  } catch (err) {
+    return [
+      `${fileLabel}:${1 + lineOffset}: TypeScript parser error (${err instanceof Error ? err.message : String(err)})`,
+    ];
+  }
 
   if (!res.diagnostics || res.diagnostics.length === 0) {
     return [];
@@ -357,6 +411,31 @@ export function checkTypeScriptSyntax(
           : diag.messageText.messageText;
     return `${fileLabel}:${line}: ${msg}`;
   });
+}
+
+/**
+ * Checks TypeScript syntax (single-file AST parse diagnostics only; never checks cross-file
+ * imports or legacy type debt) using the official `typescript` package when available.
+ */
+export function checkTypeScriptSyntax(
+  source: string,
+  fileLabel: string,
+  repoPath: string,
+  lineOffset = 0,
+  isTsx = false,
+): string[] {
+  const ts = tryResolveModuleFromRepo<TypeScriptCompilerLike>(repoPath, 'typescript');
+  if (!ts || typeof ts.transpileModule !== 'function') {
+    return [];
+  }
+
+  return collectTypeScriptSyntaxDiagnostics(
+    ts,
+    source,
+    isTsx ? `${fileLabel}.tsx` : `${fileLabel}.ts`,
+    fileLabel,
+    { lineOffset, isJsx: isTsx },
+  );
 }
 
 async function checkPlainJavaScriptSyntax(
@@ -686,24 +765,31 @@ async function runPythonGate(
   pyFiles: string[],
   timeoutMs: number,
   toolPref: 'auto' | 'ruff' | 'py_compile',
+  ruffMode: PythonRuffMode = 'errors-only',
+  ruffExtraArgs?: string[],
+  probeCache?: Map<string, boolean>,
 ): Promise<GateResult> {
   const startedAt = Date.now();
 
   if (toolPref === 'auto' || toolPref === 'ruff') {
-    const ruffBin = resolveRuffExecutable(repo.path);
+    const ruffBin = resolveRuffExecutable(repo.path, probeCache);
     if (ruffBin) {
-      const args = ['check', '--no-fix', ...pyFiles];
+      const modeArgs =
+        ruffMode === 'errors-only' ? ['--select', RUFF_ERRORS_ONLY_SELECT] : [];
+      const extraArgs = ruffExtraArgs && ruffExtraArgs.length > 0 ? ruffExtraArgs : [];
+      const args = ['check', '--no-fix', ...modeArgs, ...extraArgs, ...pyFiles];
       const res = await runSubprocessAsync(ruffBin, args, {
         cwd: repo.path,
         timeoutMs,
       });
       const passed = res.exitCode === 0 && !res.timedOut;
+      const toolLabel = ruffMode === 'errors-only' ? 'ruff (errors-only)' : 'ruff';
       return {
         repoId: repo.id,
         repoName: repo.name,
         repoPath: repo.path,
         language: 'python',
-        tool: 'ruff',
+        tool: toolLabel,
         command: `${path.basename(ruffBin)} ${args.join(' ')}`,
         files: pyFiles,
         status: passed ? 'passed' : 'failed',
@@ -712,10 +798,10 @@ async function runPythonGate(
         stdout: res.stdout,
         stderr: res.stderr,
         summary: passed
-          ? `ruff check passed on ${pyFiles.length} changed Python file(s)`
+          ? `${toolLabel} check passed on ${pyFiles.length} changed Python file(s)`
           : res.timedOut
-            ? `ruff check timed out after ${timeoutMs}ms`
-            : `ruff check failed on changed Python file(s)`,
+            ? `${toolLabel} check timed out after ${timeoutMs}ms`
+            : `${toolLabel} check failed on changed Python file(s)`,
       };
     }
     if (toolPref === 'ruff') {
@@ -737,7 +823,7 @@ async function runPythonGate(
     }
   }
 
-  const pyBin = resolvePythonExecutable(repo.path);
+  const pyBin = resolvePythonExecutable(repo.path, probeCache);
   if (!pyBin) {
     return {
       repoId: repo.id,
@@ -789,9 +875,10 @@ async function runGoGate(
   repo: WorkspaceRepo,
   goFiles: string[],
   timeoutMs: number,
+  probeCache?: Map<string, boolean>,
 ): Promise<GateResult> {
   const startedAt = Date.now();
-  const hasGoBin = commandExists('go', ['version'], repo.path);
+  const hasGoBin = commandExists('go', ['version'], repo.path, probeCache);
   if (!hasGoBin) {
     return {
       repoId: repo.id,
@@ -918,6 +1005,150 @@ async function runVueGate(
   };
 }
 
+async function runTypeScriptGate(
+  repo: WorkspaceRepo,
+  tsJsFiles: string[],
+  timeoutMs: number,
+): Promise<GateResult> {
+  const startedAt = Date.now();
+  const ts = tryResolveModuleFromRepo<TypeScriptCompilerLike>(repo.path, 'typescript');
+  const allErrors: string[] = [];
+  let checkedCount = 0;
+
+  for (const relFile of tsJsFiles) {
+    const absPath = path.join(repo.path, relFile);
+    let source: string;
+    try {
+      source = fs.readFileSync(absPath, 'utf8');
+    } catch (err) {
+      allErrors.push(`${relFile}: failed to read file (${err instanceof Error ? err.message : String(err)})`);
+      continue;
+    }
+
+    const lower = relFile.toLowerCase();
+    const isJs = /\.(jsx?|mjs|cjs)$/.test(lower);
+    const isJsx = /\.(tsx|jsx)$/.test(lower);
+
+    if (ts && typeof ts.transpileModule === 'function') {
+      checkedCount += 1;
+      allErrors.push(
+        ...collectTypeScriptSyntaxDiagnostics(ts, source, relFile, relFile, {
+          allowJs: true,
+          isJsx,
+        }),
+      );
+    } else if (isJs && !isJsx) {
+      checkedCount += 1;
+      const jsErrors = await checkPlainJavaScriptSyntax(source, relFile, timeoutMs);
+      allErrors.push(...jsErrors);
+    }
+  }
+
+  if (checkedCount === 0 && allErrors.length === 0) {
+    return {
+      repoId: repo.id,
+      repoName: repo.name,
+      repoPath: repo.path,
+      language: 'typescript',
+      tool: 'ts-syntax',
+      command: `ts-syntax ${tsJsFiles.join(' ')}`,
+      files: tsJsFiles,
+      status: 'skipped',
+      durationMs: Date.now() - startedAt,
+      exitCode: null,
+      stdout: '',
+      stderr: '',
+      summary: 'TypeScript compiler package not available; skipped standalone TS/TSX syntax gate',
+    };
+  }
+
+  const passed = allErrors.length === 0;
+  return {
+    repoId: repo.id,
+    repoName: repo.name,
+    repoPath: repo.path,
+    language: 'typescript',
+    tool: 'ts-syntax',
+    command: `ts-syntax ${tsJsFiles.join(' ')}`,
+    files: tsJsFiles,
+    status: passed ? 'passed' : 'failed',
+    durationMs: Date.now() - startedAt,
+    exitCode: passed ? 0 : 1,
+    stdout: '',
+    stderr: allErrors.join('\n'),
+    summary: passed
+      ? `TS/JS syntax check passed on ${checkedCount} changed file(s)`
+      : `TS/JS syntax check failed (${allErrors.length} error(s))`,
+  };
+}
+
+async function runPhpGate(
+  repo: WorkspaceRepo,
+  phpFiles: string[],
+  timeoutMs: number,
+  probeCache?: Map<string, boolean>,
+): Promise<GateResult> {
+  const startedAt = Date.now();
+  const hasPhp = commandExists('php', ['-v'], repo.path, probeCache);
+  if (!hasPhp) {
+    return {
+      repoId: repo.id,
+      repoName: repo.name,
+      repoPath: repo.path,
+      language: 'php',
+      tool: 'php -l',
+      command: 'php -l',
+      files: phpFiles,
+      status: 'skipped',
+      durationMs: Date.now() - startedAt,
+      exitCode: null,
+      stdout: '',
+      stderr: '',
+      summary: 'php CLI not found on PATH; skipped PHP fast gate',
+    };
+  }
+
+  const stdouts: string[] = [];
+  const stderrs: string[] = [];
+  let allPassed = true;
+  let lastExitCode: number | null = 0;
+  let anyTimedOut = false;
+
+  for (const relFile of phpFiles) {
+    const res = await runSubprocessAsync('php', ['-l', relFile], {
+      cwd: repo.path,
+      timeoutMs,
+    });
+    if (res.timedOut) anyTimedOut = true;
+    if (res.exitCode !== 0 || res.timedOut) {
+      allPassed = false;
+      lastExitCode = res.exitCode;
+      if (res.stdout) stdouts.push(res.stdout);
+      if (res.stderr) stderrs.push(res.stderr);
+    }
+  }
+
+  return {
+    repoId: repo.id,
+    repoName: repo.name,
+    repoPath: repo.path,
+    language: 'php',
+    tool: 'php -l',
+    command: `php -l ${phpFiles.join(' ')}`,
+    files: phpFiles,
+    status: allPassed ? 'passed' : 'failed',
+    durationMs: Date.now() - startedAt,
+    exitCode: allPassed ? 0 : lastExitCode,
+    stdout: stdouts.join('\n'),
+    stderr: stderrs.join('\n'),
+    summary: allPassed
+      ? `php -l passed on ${phpFiles.length} changed PHP file(s)`
+      : anyTimedOut
+        ? `php -l timed out after ${timeoutMs}ms`
+        : `php -l detected syntax error(s) in changed PHP file(s)`,
+  };
+}
+
 function isSafeShellPathToken(arg: string): boolean {
   if (/[\r\n\0]/.test(arg)) return false;
   if (process.platform === 'win32' && /[%&|^<>!]/.test(arg)) return false;
@@ -1036,7 +1267,8 @@ async function runCustomGate(
 
 /**
  * Executes incremental sub-second/few-second static checks strictly against changed files
- * (Python / Go / Vue + optional `.dev-council.yaml` custom gates) so untouched legacy debt never blocks.
+ * (Python / Go / Vue / TypeScript-JS / PHP + optional `.dev-council.yaml` custom gates)
+ * concurrently across repositories so untouched legacy debt never blocks.
  */
 export async function runFastGates(
   workspace: WorkspaceInfo,
@@ -1058,62 +1290,97 @@ export async function runFastGates(
   const pythonTool = options?.pythonTool ?? 'auto';
 
   const workspaceProjectCfg = loadProjectGatesConfig(workspace.rootDir);
-  const results: GateResult[] = [];
+  const probeCache = new Map<string, boolean>();
 
-  for (const repo of workspace.repos) {
-    const { files: rawChanged } = listRepoChangedFiles(repo.path, {
-      baseRef: options?.baseRef,
-      includeUntracked: true,
-    });
-
-    const changedFiles = rawChanged
-      .filter((entry) => entry.status !== 'deleted')
-      .map((entry) => entry.path)
-      .filter((relPath) => {
-        if (classifyFileExclusion(relPath)) return false;
-        if (isGeneratedFilename(relPath)) return false;
-        return isRegularFile(path.join(repo.path, relPath));
+  const perRepoResults = await Promise.all(
+    workspace.repos.map(async (repo): Promise<GateResult[]> => {
+      const repoResults: GateResult[] = [];
+      const { files: rawChanged } = listRepoChangedFiles(repo.path, {
+        baseRef: options?.baseRef,
+        includeUntracked: true,
       });
 
-    const repoProjectCfg =
-      repo.path !== workspace.rootDir
-        ? loadProjectGatesConfig(repo.path)
-        : { disableBuiltin: [], customGates: [] };
+      const changedFiles = rawChanged
+        .filter((entry) => entry.status !== 'deleted')
+        .map((entry) => entry.path)
+        .filter((relPath) => {
+          if (classifyFileExclusion(relPath)) return false;
+          if (isGeneratedFilename(relPath)) return false;
+          return isRegularFile(path.join(repo.path, relPath));
+        });
 
-    const disabledBuiltin = new Set<GateLanguage>([
-      ...(workspaceProjectCfg.disableBuiltin ?? []),
-      ...(repoProjectCfg.disableBuiltin ?? []),
-    ]);
+      const repoProjectCfg =
+        repo.path !== workspace.rootDir
+          ? loadProjectGatesConfig(repo.path)
+          : { disableBuiltin: [], customGates: [] };
 
-    const pyFiles = changedFiles.filter((f) => /\.py$/i.test(f));
-    const goFiles = changedFiles.filter((f) => /\.go$/i.test(f));
-    const vueFiles = changedFiles.filter((f) => /\.vue$/i.test(f));
+      const disabledBuiltin = new Set<GateLanguage>([
+        ...(workspaceProjectCfg.disableBuiltin ?? []),
+        ...(repoProjectCfg.disableBuiltin ?? []),
+      ]);
 
-    if (pyFiles.length > 0 && !disabledBuiltin.has('python')) {
-      results.push(await runPythonGate(repo, pyFiles, timeoutMs, pythonTool));
-    }
+      const effectiveRuffMode: PythonRuffMode =
+        options?.pythonRuffMode ??
+        repoProjectCfg.pythonRuffMode ??
+        workspaceProjectCfg.pythonRuffMode ??
+        'errors-only';
+      const effectiveRuffArgs =
+        repoProjectCfg.pythonRuffArgs ?? workspaceProjectCfg.pythonRuffArgs;
 
-    if (goFiles.length > 0 && !disabledBuiltin.has('go')) {
-      results.push(await runGoGate(repo, goFiles, timeoutMs));
-    }
+      const pyFiles = changedFiles.filter((f) => /\.py$/i.test(f));
+      const goFiles = changedFiles.filter((f) => /\.go$/i.test(f));
+      const vueFiles = changedFiles.filter((f) => /\.vue$/i.test(f));
+      const tsJsFiles = changedFiles.filter((f) => /\.(?:[cm]?ts|tsx|[cm]?js|jsx)$/i.test(f));
+      const phpFiles = changedFiles.filter((f) => /\.php$/i.test(f));
 
-    if (vueFiles.length > 0 && !disabledBuiltin.has('vue')) {
-      results.push(await runVueGate(repo, vueFiles, timeoutMs));
-    }
-
-    const customGates: CustomGateConfig[] = [
-      ...(workspaceProjectCfg.customGates ?? []),
-      ...(repoProjectCfg.customGates ?? []),
-      ...(options?.customGates ?? []),
-    ];
-
-    for (const gate of customGates) {
-      const customResult = await runCustomGate(repo, gate, changedFiles, timeoutSec);
-      if (customResult) {
-        results.push(customResult);
+      if (pyFiles.length > 0 && !disabledBuiltin.has('python')) {
+        repoResults.push(
+          await runPythonGate(
+            repo,
+            pyFiles,
+            timeoutMs,
+            pythonTool,
+            effectiveRuffMode,
+            effectiveRuffArgs,
+            probeCache,
+          ),
+        );
       }
-    }
-  }
+
+      if (goFiles.length > 0 && !disabledBuiltin.has('go')) {
+        repoResults.push(await runGoGate(repo, goFiles, timeoutMs, probeCache));
+      }
+
+      if (vueFiles.length > 0 && !disabledBuiltin.has('vue')) {
+        repoResults.push(await runVueGate(repo, vueFiles, timeoutMs));
+      }
+
+      if (tsJsFiles.length > 0 && !disabledBuiltin.has('typescript')) {
+        repoResults.push(await runTypeScriptGate(repo, tsJsFiles, timeoutMs));
+      }
+
+      if (phpFiles.length > 0 && !disabledBuiltin.has('php')) {
+        repoResults.push(await runPhpGate(repo, phpFiles, timeoutMs, probeCache));
+      }
+
+      const customGates: CustomGateConfig[] = [
+        ...(workspaceProjectCfg.customGates ?? []),
+        ...(repoProjectCfg.customGates ?? []),
+        ...(options?.customGates ?? []),
+      ];
+
+      for (const gate of customGates) {
+        const customResult = await runCustomGate(repo, gate, changedFiles, timeoutSec);
+        if (customResult) {
+          repoResults.push(customResult);
+        }
+      }
+
+      return repoResults;
+    }),
+  );
+
+  const results: GateResult[] = perRepoResults.flat();
 
   const failedCount = results.filter((r) => r.status === 'failed').length;
   const passedCount = results.filter((r) => r.status === 'passed').length;

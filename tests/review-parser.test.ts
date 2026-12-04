@@ -936,3 +936,144 @@ describe('P0: JSON Escape Repair, Fallback Safety, Judge Baseline Auto-Compositi
   });
 });
 
+describe('P1: Code Review Verdict Accuracy & Changed-Repo Deploy Order', () => {
+  it('keeps unanimous approve verdict when only non-blocking P2 suggestions exist, and downgrades partial JSON fallback to comment', () => {
+    const m1 = parseCodeReviewOutput(
+      JSON.stringify({
+        verdict: 'approve',
+        summary: 'Looks good, 1 minor nit',
+        findings: [
+          {
+            severity: 'P2',
+            category: 'other',
+            title: 'Consider extracting helper constant',
+            repo: 'backend',
+            file: 'app/quota.py',
+            line: 14,
+            description: 'Non-blocking readability suggestion.',
+          },
+        ],
+      }),
+      'agy-hydrogen',
+    );
+    const m2 = parseCodeReviewOutput(
+      JSON.stringify({
+        verdict: 'approve',
+        summary: 'Clean implementation',
+        findings: [],
+      }),
+      'agy-neon-high',
+    );
+
+    const unanimousApprove = mergeCodeReviews([m1, m2]);
+    expect(unanimousApprove.verdict).toBe('approve');
+    expect(unanimousApprove.stats.p2).toBe(1);
+
+    // Partial fallback (1 approve + 1 JSON_PARSE_FALLBACK) MUST NOT silently approve
+    const brokenPeer = parseCodeReviewOutput('unparseable raw prose output', 'agy-opus');
+    expect(brokenPeer.parseFallback).toBe(true);
+    const partialFallback = mergeCodeReviews([m2, brokenPeer]);
+    expect(partialFallback.verdict).toBe('comment');
+    expect(partialFallback.warnings.some((w) => w.includes('[PARTIAL_PARSE_FALLBACK]'))).toBe(true);
+
+    // All fallback -> unknown
+    const allFallback = mergeCodeReviews([brokenPeer]);
+    expect(allFallback.verdict).toBe('unknown');
+
+    // Any explicit comment -> comment
+    const commenter = parseCodeReviewOutput(
+      JSON.stringify({ verdict: 'comment', summary: 'Question about naming', findings: [] }),
+      'agy-opus',
+    );
+    expect(mergeCodeReviews([m2, commenter]).verdict).toBe('comment');
+  });
+
+  it('scopes deploy & rollback steps to repositories with actual changed files in contextPack', async () => {
+    const { computeDeployAndRollbackOrder } = await import('../src/prompts.js');
+    const workspace = {
+      mode: 'parent-multi' as const,
+      rootDir: '/ws',
+      devFlowDir: '/ws/.dev-flow',
+      repos: [
+        {
+          id: 'frontend',
+          name: 'frontend',
+          role: 'frontend' as const,
+          stack: 'vue' as const,
+          detectedStacks: ['vue' as const],
+          path: '/ws/frontend',
+          gitDir: '/ws/frontend/.git',
+          commonGitDir: '/ws/frontend/.git',
+          excludeConfigured: true,
+        },
+        {
+          id: 'backend',
+          name: 'backend',
+          role: 'backend' as const,
+          stack: 'python' as const,
+          detectedStacks: ['python' as const],
+          path: '/ws/backend',
+          gitDir: '/ws/backend/.git',
+          commonGitDir: '/ws/backend/.git',
+          excludeConfigured: true,
+        },
+        {
+          id: 'go-worker',
+          name: 'go-worker',
+          role: 'go-service' as const,
+          stack: 'go' as const,
+          detectedStacks: ['go' as const],
+          path: '/ws/go-worker',
+          gitDir: '/ws/go-worker/.git',
+          commonGitDir: '/ws/go-worker/.git',
+          excludeConfigured: true,
+        },
+      ],
+    };
+
+    // Only `backend` has changed files -> deploy order must NOT list untouched `frontend` or `go-worker`
+    const backendOnlyOrder = computeDeployAndRollbackOrder(workspace, {
+      workspaceMode: 'parent-multi',
+      workspaceRoot: '/ws',
+      generatedAt: new Date().toISOString(),
+      warnings: [],
+      files: [
+        {
+          repoId: 'backend',
+          repoName: 'backend',
+          repoRole: 'backend',
+          repoPath: '/ws/backend',
+          path: 'app/views.py',
+          status: 'modified',
+          kind: 'normal',
+          riskTags: [],
+          additions: 5,
+          deletions: 1,
+          diff: '+ok',
+          redactedSecretsCount: 0,
+        },
+      ],
+      excluded: [],
+      stats: {
+        totalReposScanned: 3,
+        includedFiles: 1,
+        highRiskFiles: 0,
+        generatedSummaries: 0,
+        excludedFiles: 0,
+        excludedSensitive: 0,
+        excludedLockfiles: 0,
+        excludedBuildCache: 0,
+        redactedSecrets: 0,
+        totalChars: 10,
+        budgetChars: 120000,
+        truncated: false,
+      },
+      markdown: '',
+    });
+    const joined = backendOnlyOrder.deploySteps.join('\n');
+    expect(joined).toContain('backend (python)');
+    expect(joined).not.toContain('frontend');
+    expect(joined).not.toContain('go-worker');
+  });
+});
+

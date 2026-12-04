@@ -8,11 +8,11 @@ import {
   classifyFileExclusion,
   detectRiskTags,
   redactInlineSecrets,
+  splitBatchedGitDiff,
 } from '../src/context-pack.js';
 import { canonicalizePath } from '../src/paths.js';
 import {
   ensureTask,
-  getTaskArtifactPath,
   listTasks,
   loadTask,
   readDecisions,
@@ -21,12 +21,14 @@ import {
   writeDecisions,
 } from '../src/task.js';
 import {
+  classifyRepo,
   ensureGitExclude,
   linkRepositories,
   loadWorkspaceRegistry,
   resolveGitDirs,
   resolveWorkspace,
   unlinkRepositories,
+  updateProjectWorkspaceExcludes,
 } from '../src/workspace.js';
 
 function runGit(cwd: string, args: string[]): string {
@@ -583,6 +585,169 @@ describe('Milestone 2: Smart Context Pack (Multi-Repo Diff Denoising, Sensitive 
     expect(pack.stats.excludedSensitive).toBe(1);
     expect(pack.files.map((f) => f.path)).toEqual(['src/ok.ts']);
     expect(pack.markdown).not.toContain('SUPER_SENSITIVE_OLD_KEY_LINE');
+  });
+
+  it('P1: supports workspace.excludeRepos globs & repoOverrides in .dev-council.yaml and PHP stacks without nested-Python misclassification', () => {
+    const parentDir = path.join(tmpRoot, 'bk-account-ws');
+    const feRepo = path.join(parentDir, 'frontend');
+    const beRepo = path.join(parentDir, 'backend');
+    const copyRepo = path.join(parentDir, 'backend-copy');
+    const portalRepo = path.join(parentDir, 'portal');
+    const reactToolsRepo = path.join(parentDir, 'react-app');
+
+    createCleanGitRepo(feRepo, {
+      'package.json': JSON.stringify({ name: 'frontend', dependencies: { vue: '^3.5.0' } }),
+    });
+    createCleanGitRepo(beRepo, {
+      'requirements.txt': 'django==4.2\n',
+    });
+    createCleanGitRepo(copyRepo, {
+      'requirements.txt': 'django==4.2\n',
+    });
+    createCleanGitRepo(portalRepo, {
+      'index.php': '<?php echo "hi";\n',
+      'application/controllers/Home.php': '<?php class Home {}\n',
+      'scripts/requirements.txt': 'requests==2.32.0\n',
+    });
+    createCleanGitRepo(reactToolsRepo, {
+      'package.json': JSON.stringify({ name: 'react-app', dependencies: { react: '^19.0.0' } }),
+      'scripts/requirements.txt': 'requests==2.32.0\n',
+    });
+
+    // Write existing gates config + repoOverrides, then update excludes via updateProjectWorkspaceExcludes
+    fs.writeFileSync(
+      path.join(parentDir, '.dev-council.yaml'),
+      [
+        'gates:',
+        '  pythonRuffMode: errors-only',
+        'workspace:',
+        '  repoOverrides:',
+        '    portal:',
+        '      role: backend',
+        '      stack: php',
+      ].join('\n'),
+      'utf8',
+    );
+    const updated = updateProjectWorkspaceExcludes(parentDir, { add: ['*-copy'] });
+    expect(updated.excludeRepos).toEqual(['*-copy']);
+    // Existing `gates` section must remain intact
+    expect(fs.readFileSync(updated.configPath, 'utf8')).toContain('pythonRuffMode: errors-only');
+
+    const ws = resolveWorkspace(parentDir, { homeDir: councilHome });
+    expect(ws.mode).toBe('parent-multi');
+    expect(ws.repos.map((r) => r.name)).toEqual(
+      expect.arrayContaining(['frontend', 'backend', 'portal', 'react-app']),
+    );
+    expect(ws.repos.map((r) => r.name)).not.toContain('backend-copy');
+    expect(ws.excludedRepos).toEqual(['backend-copy']);
+
+    const classifiedPortal = classifyRepo(portalRepo);
+    expect(classifiedPortal.role).toBe('backend');
+    expect(classifiedPortal.stack).toBe('php');
+    expect(classifiedPortal.detectedStacks).toEqual(['php']);
+
+    // A Node/React repo containing `scripts/requirements.txt` must NOT be misclassified as `backend (python)`
+    const classifiedReact = classifyRepo(reactToolsRepo);
+    expect(classifiedReact.role).toBe('repo');
+    expect(classifiedReact.stack).toBe('node');
+    expect(classifiedReact.detectedStacks).toEqual(['node']);
+  });
+
+  it('P1: tightens /secret/i to allow code files (with inline redaction), batches tracked diffs accurately, and expands SaaS risk tags', () => {
+    // 1. Source code files containing `secret` are reviewable, while data/config/extensionless files remain hard-excluded
+    expect(classifyFileExclusion('app/secret_sanitizer.py')).toBeNull();
+    expect(classifyFileExclusion('src/utils/redact_secrets.ts')).toBeNull();
+    expect(classifyFileExclusion('src/components/SecretBadge.vue')).toBeNull();
+    expect(classifyFileExclusion('client_secret.json')).toBe('sensitive');
+    expect(classifyFileExclusion('client_secret.yaml')).toBe('sensitive');
+    expect(classifyFileExclusion('db_secret.toml')).toBe('sensitive');
+    expect(classifyFileExclusion('secret')).toBe('sensitive');
+    expect(classifyFileExclusion('secrets/helper.py')).toBe('sensitive');
+
+    // 2. Expanded AUTH/TENANT risk signals
+    expect(detectRiskTags('app/views.py', '+@login_exempt\n+def hook(req): pass')).toEqual(['AUTH/TENANT']);
+    expect(detectRiskTags('app/views.py', '+permission_classes = [IsAdmin]')).toEqual(['AUTH/TENANT']);
+    expect(detectRiskTags('app/quota.py', '+with transaction.atomic():\n+    qs.select_for_update()')).toEqual([
+      'AUTH/TENANT',
+    ]);
+    expect(detectRiskTags('app/apigw/sync.py', '+x = 1')).toEqual(['AUTH/TENANT']);
+    expect(detectRiskTags('app/lock.php', '+$db->query("SELECT GET_LOCK(\'k\', 5)");')).toEqual(['AUTH/TENANT']);
+
+    // 3. Multi-file tracked diffs (modified, deleted, renamed, path with space, and `secret_sanitizer.py`) batched cleanly
+    const repoDir = path.join(tmpRoot, 'batched-diff-repo');
+    createCleanGitRepo(repoDir, {
+      'app/secret_sanitizer.py': 'def mask(val: str) -> str:\n    return "***"\n',
+      'app/old name.py': 'x = 1\n',
+      'app/to_delete.py': 'gone = True\n',
+      'app/rename_src.py': 'def keep():\n    a = 10\n    b = 20\n    c = 30\n    return a + b + c\n',
+    });
+
+    fs.writeFileSync(
+      path.join(repoDir, 'app/secret_sanitizer.py'),
+      'TEST_KEY = "sk-proj-AbCdEfGhIjKlMnOpQrStUvWxYz123456"\ndef mask(val: str) -> str:\n    return "[MASKED]"\n',
+    );
+    fs.writeFileSync(path.join(repoDir, 'app/old name.py'), 'x = 2\n');
+    fs.rmSync(path.join(repoDir, 'app/to_delete.py'));
+    runGit(repoDir, ['mv', 'app/rename_src.py', 'app/rename_dst.py']);
+    fs.writeFileSync(
+      path.join(repoDir, 'app/rename_dst.py'),
+      'def keep():\n    a = 10\n    b = 20\n    c = 30\n    return 2\n',
+    );
+
+    const ws = resolveWorkspace(repoDir, { homeDir: councilHome });
+    const pack = buildContextPack(ws);
+
+    const sanitizerEntry = pack.files.find((f) => f.path === 'app/secret_sanitizer.py');
+    expect(sanitizerEntry).toBeDefined();
+    expect(sanitizerEntry!.diff).toContain('[REDACTED_SECRET_KEY]');
+    expect(sanitizerEntry!.diff).not.toContain('AbCdEfGhIjKlMnOpQrStUvWxYz');
+
+    const spaceEntry = pack.files.find((f) => f.path === 'app/old name.py');
+    expect(spaceEntry?.diff).toContain('+x = 2');
+
+    const deletedEntry = pack.files.find((f) => f.path === 'app/to_delete.py');
+    expect(deletedEntry?.status).toBe('deleted');
+    expect(deletedEntry?.diff).toContain('-gone = True');
+
+    const renamedEntry = pack.files.find((f) => f.path === 'app/rename_dst.py');
+    expect(renamedEntry?.status).toBe('renamed');
+    expect(renamedEntry?.diff).toContain('+    return 2');
+
+    // Direct unit check on splitBatchedGitDiff including suffix collision (`foo.py` vs `dir b/foo.py`)
+    // with git's trailing `\t` on space paths and binary files lacking `---`/`+++` lines
+    const sampleBatched = [
+      'diff --git a/foo.py b/foo.py',
+      '--- a/foo.py',
+      '+++ b/foo.py',
+      '@@ -1 +1 @@',
+      '-root_old',
+      '+root_new',
+      'diff --git a/dir b/foo.py b/dir b/foo.py',
+      '--- a/dir b/foo.py\t',
+      '+++ b/dir b/foo.py\t',
+      '@@ -1 +1 @@',
+      '-nested_old',
+      '+nested_new',
+      'diff --git a/logo.bin b/logo.bin',
+      'Binary files a/logo.bin and b/logo.bin differ',
+      'diff --git a/dir b/logo.bin b/dir b/logo.bin',
+      'Binary files a/dir b/logo.bin and b/dir b/logo.bin differ',
+      'diff --git a/b.py b/b.py',
+      '--- a/b.py',
+      '+++ /dev/null',
+      '@@ -1 +0,0 @@',
+      '-gone',
+    ].join('\n');
+    const split = splitBatchedGitDiff(
+      sampleBatched,
+      new Set(['foo.py', 'dir b/foo.py', 'logo.bin', 'dir b/logo.bin', 'b.py']),
+    );
+    expect(split.get('foo.py')).toContain('+root_new');
+    expect(split.get('foo.py')).not.toContain('+nested_new');
+    expect(split.get('dir b/foo.py')).toContain('+nested_new');
+    expect(split.get('logo.bin')).toContain('Binary files a/logo.bin');
+    expect(split.get('dir b/logo.bin')).toContain('Binary files a/dir b/logo.bin');
+    expect(split.get('b.py')).toContain('-gone');
   });
 });
 

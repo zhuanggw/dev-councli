@@ -75,9 +75,20 @@ function sanitizeCacheModelFilename(modelId: string): string {
   return `${safe}.json`;
 }
 
-function computeContextFingerprint(contextPack: ContextPack, baseRef?: string): string {
+export function computeContextFingerprint(
+  contextPack: ContextPack,
+  options?: {
+    baseRef?: string;
+    designMarkdown?: string | null;
+    decisionsMarkdown?: string | null;
+    budgetChars?: number;
+  },
+): string {
   const hash = crypto.createHash('sha256');
-  hash.update(`base:${baseRef ?? ''}\n`);
+  hash.update(`base:${options?.baseRef ?? ''}\n`);
+  hash.update(`budget:${options?.budgetChars ?? contextPack.stats.budgetChars}\n`);
+  hash.update(`design:${options?.designMarkdown ?? ''}\n`);
+  hash.update(`decisions:${options?.decisionsMarkdown ?? ''}\n`);
   for (const f of contextPack.files) {
     hash.update(`file:${f.repoId}:${f.path}:${f.status}:${f.kind}\n`);
     hash.update(f.diff);
@@ -237,15 +248,17 @@ export function registerReviewCodeCommand(program: Command): void {
       }
 
       // Step 2: Smart Context Pack
+      const effectiveBudgetChars = budgetChars ?? config.defaults.contextBudgetChars;
       const contextPack = buildContextPack(workspace, {
         baseRef: opts.base,
-        budgetChars: budgetChars ?? config.defaults.contextBudgetChars,
+        budgetChars: effectiveBudgetChars,
       });
 
       if (contextPack.files.length === 0) {
         if (!opts.only) {
           pruneCodeReviewRunsDir(runsDir, new Set());
         }
+        const emptyWarnings = haltWarning ? [haltWarning] : [];
         const emptyMarkdown = [
           '# Stage 6 多仓代码双审共识报告（Code Review）',
           '',
@@ -253,7 +266,7 @@ export function registerReviewCodeCommand(program: Command): void {
           `- **Verdict**: \`approve\``,
           `- **Fast Gates**: ${gatesReport.summary}`,
           `- **Generated At**: ${new Date().toISOString()}`,
-          ...(haltWarning ? ['', `> ⚠️ ${haltWarning}`] : []),
+          ...emptyWarnings.flatMap((w) => ['', `> ⚠️ ${w}`]),
           '',
           '_当前工作区相对于基准无待审代码变更，未调用审查模型。_',
           '',
@@ -278,15 +291,15 @@ export function registerReviewCodeCommand(program: Command): void {
                 gates: gatesReport,
                 contextStats: contextPack.stats,
                 findings: [],
-                warnings: haltWarning ? [haltWarning] : [],
+                warnings: emptyWarnings,
               },
               null,
               2,
             )}\n`,
           );
         } else {
-          if (haltWarning) {
-            process.stdout.write(`Warning: ${haltWarning}\n`);
+          for (const w of emptyWarnings) {
+            process.stdout.write(`Warning: ${w}\n`);
           }
           process.stdout.write(
             `No reviewable code changes detected for task "${manifest.id}". Wrote summary to ${outputPath}\n`,
@@ -295,9 +308,14 @@ export function registerReviewCodeCommand(program: Command): void {
         return;
       }
 
-      const contextFingerprint = computeContextFingerprint(contextPack, opts.base);
       const designMarkdown = loadEffectiveDesignSpec(workspace.rootDir, manifest.id);
       const decisionsMarkdown = readDecisions(workspace.rootDir, manifest.id);
+      const contextFingerprint = computeContextFingerprint(contextPack, {
+        baseRef: opts.base,
+        designMarkdown,
+        decisionsMarkdown,
+        budgetChars: effectiveBudgetChars,
+      });
 
       const configuredReviewers = opts.reviewers
         ? Array.from(

@@ -64,11 +64,18 @@ const BUILD_CACHE_EXT_RE = /\.(pyc|pyo|min\.js|min\.css|map|tsbuildinfo|wasm|o|a
 const SENSITIVE_BASENAME_PATTERNS = [
   /^\.env(\..+)?$/i,
   /\.(pem|key|p12|pfx|jks|keystore)$/i,
-  /secret/i,
   /^credentials(\..+)?$/i,
   /^id_(rsa|dsa|ecdsa|ed25519)$/i,
   /^\.(npmrc|pypirc|netrc)$/i,
 ];
+
+/**
+ * Recognized source/documentation extensions that may legitimately contain the word `secret`
+ * in their filename (e.g. `secret_sanitizer.py`, `redact_secrets.ts`) while remaining protected
+ * by inline secret redaction. Data/config/extensionless `*secret*` files remain hard-excluded.
+ */
+const SAFE_CODE_EXT_FOR_SECRET_NAME_RE =
+  /\.(py|pyi|ts|tsx|mts|cts|js|jsx|mjs|cjs|go|vue|php|java|kt|rs|rb|cs|c|cc|cpp|h|hpp|swift|scala|md|rst)$/i;
 
 const SENSITIVE_DIR_NAMES = new Set(['.secrets', 'secrets', 'private-keys']);
 
@@ -120,7 +127,7 @@ export function normalizePosixPath(filePath: string): string {
 
 /**
  * Classifies whether a file must be excluded before ever reading its contents or diffing it.
- * Enforces hard exclusion of `.env*`, `*.pem`, `*.key`, `*secret*`, `credentials.*`,
+ * Enforces hard exclusion of `.env*`, `*.pem`, `*.key`, `*secret*` data/config files, `credentials.*`,
  * lockfiles (`pnpm-lock.yaml`, `poetry.lock`, `uv.lock`, `go.sum`, etc.), and build caches.
  */
 export function classifyFileExclusion(relPath: string): ExcludedFileReason | null {
@@ -142,6 +149,9 @@ export function classifyFileExclusion(relPath: string): ExcludedFileReason | nul
     if (pattern.test(basename)) {
       return 'sensitive';
     }
+  }
+  if (/secret/i.test(basename) && !SAFE_CODE_EXT_FOR_SECRET_NAME_RE.test(basename)) {
+    return 'sensitive';
   }
 
   if (LOCKFILE_NAMES.has(lowerBase)) {
@@ -281,14 +291,15 @@ export function detectRiskTags(relPath: string, diffText: string): RiskTag[] {
     tags.add('CONTRACT/PROTO');
   }
 
-  // 3. AUTH/TENANT (strictly token-bounded path segments or explicit security identifiers in diff)
+  // 3. AUTH/TENANT (strictly token-bounded path segments or explicit security/concurrency identifiers in diff)
   if (
-    /(^|\/|[_-])(auth|rbac|acl|permissions?|policies|policy|tenants?|multi[_-]?tenant|guards?|middlewares?|jwt|oauth|sessions?|billing|quotas?|subscriptions?|entitlements?)($|\/|[_.-])/i.test(
+    /(^|\/|[_-])(auth|rbac|acl|permissions?|policies|policy|tenants?|multi[_-]?tenant|guards?|middlewares?|jwt|oauth|sessions?|billing|quotas?|subscriptions?|entitlements?|apigw)($|\/|[_.-])/i.test(
       tokenizedPath,
     ) ||
-    /\b(tenant_id|organization_id|org_id|workspace_id|require_permission|check_permission|has_role|is_admin|x-tenant-id|row_level_security)\b/i.test(
+    /\b(tenant_id|organization_id|org_id|workspace_id|space_id|require_permission|check_permission|has_role|is_admin|is_superuser|is_staff|login_exempt|csrf_exempt|authentication_classes|permission_classes|get_request_username|x-tenant-id|row_level_security|select_for_update|GET_LOCK|RELEASE_LOCK|on_commit)\b/i.test(
       changedLines,
-    )
+    ) ||
+    /\btransaction\.atomic\b/.test(changedLines)
   ) {
     tags.add('AUTH/TENANT');
   }
@@ -302,6 +313,7 @@ function runGitSafe(repoPath: string, args: string[]): { ok: boolean; stdout: st
       cwd: repoPath,
       encoding: 'utf8',
       maxBuffer: GIT_MAX_BUFFER_BYTES,
+      windowsHide: true,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     return { ok: true, stdout, stderr: '' };
@@ -613,6 +625,133 @@ function computeFileSortScore(file: PackedDiffFile): number {
   return file.riskTags.reduce((sum, tag) => sum + RISK_TAG_WEIGHT[tag], 0);
 }
 
+const GIT_DIFF_BATCH_MAX_PATHS = 80;
+
+function stripGitHeaderTrailingTab(rawPath: string): string {
+  const withoutTab = rawPath.endsWith('\t') ? rawPath.slice(0, -1) : rawPath;
+  return normalizePosixPath(withoutTab);
+}
+
+function extractDiffBlockTargetPath(block: string, expectedPaths: ReadonlySet<string>): string | null {
+  const lines = block.split(/\r?\n/);
+  const header = lines[0] ?? '';
+
+  // 1. Parse explicit unified diff metadata headers FIRST (stopping before hunk body `@@ `)
+  //    so paths with spaces or embedded ` b/` segments (e.g. `dir b/foo.py`) never collide with `foo.py`.
+  const maxHeaderLines = Math.min(lines.length, 12);
+  for (let i = 1; i < maxHeaderLines; i += 1) {
+    const line = lines[i]!;
+    if (line.startsWith('@@ ')) {
+      break;
+    }
+    if (line.startsWith('rename to ')) {
+      return normalizePosixPath(line.slice('rename to '.length));
+    }
+    if (line.startsWith('+++ b/')) {
+      return stripGitHeaderTrailingTab(line.slice('+++ b/'.length));
+    }
+    if (line.startsWith('--- a/') && lines[i + 1] === '+++ /dev/null') {
+      return stripGitHeaderTrailingTab(line.slice('--- a/'.length));
+    }
+  }
+
+  // 2. Fallback for binary diffs, pure mode changes, or empty files that lack `---`/`+++` headers:
+  //    prefer exact `diff --git a/<p> b/<p>` match, then match longest candidate suffix first.
+  if (header.startsWith('diff --git ') && expectedPaths.size > 0) {
+    const sortedCandidates = Array.from(expectedPaths).sort((a, b) => b.length - a.length);
+    for (const candidate of sortedCandidates) {
+      if (
+        header === `diff --git a/${candidate} b/${candidate}` ||
+        header === `diff --git "a/${candidate}" "b/${candidate}"`
+      ) {
+        return candidate;
+      }
+    }
+    for (const candidate of sortedCandidates) {
+      if (header.endsWith(` b/${candidate}`) || header.endsWith(` "b/${candidate}"`)) {
+        return candidate;
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Splits a multi-file unified `git diff` stdout stream into per-file diff blocks keyed by POSIX path.
+ */
+export function splitBatchedGitDiff(
+  stdout: string,
+  expectedPaths: ReadonlySet<string>,
+): Map<string, string> {
+  const byPath = new Map<string, string>();
+  if (!stdout.trim()) {
+    return byPath;
+  }
+
+  // Unified diff content lines always start with `+`, `-`, or ` `, so column-0 `diff --git ` is always a file boundary
+  const chunks = stdout.split(/(?=^diff --git )/m);
+  for (const rawChunk of chunks) {
+    const trimmed = rawChunk.trimEnd();
+    if (!trimmed.startsWith('diff --git ')) continue;
+    const targetPath = extractDiffBlockTargetPath(trimmed, expectedPaths);
+    if (targetPath) {
+      byPath.set(targetPath, trimmed);
+    }
+  }
+  return byPath;
+}
+
+function collectBatchedTrackedDiffs(
+  repoPath: string,
+  targetRef: string | null,
+  entries: RawChangedFile[],
+): Map<string, string> {
+  const result = new Map<string, string>();
+  if (entries.length === 0) {
+    return result;
+  }
+
+  const batches: RawChangedFile[][] = [];
+  let currentBatch: RawChangedFile[] = [];
+  let currentPathCount = 0;
+
+  for (const entry of entries) {
+    const needed = entry.oldPath ? 2 : 1;
+    if (currentBatch.length > 0 && currentPathCount + needed > GIT_DIFF_BATCH_MAX_PATHS) {
+      batches.push(currentBatch);
+      currentBatch = [];
+      currentPathCount = 0;
+    }
+    currentBatch.push(entry);
+    currentPathCount += needed;
+  }
+  if (currentBatch.length > 0) {
+    batches.push(currentBatch);
+  }
+
+  for (const batch of batches) {
+    const pathArgs: string[] = [];
+    const expectedPaths = new Set<string>();
+    for (const entry of batch) {
+      expectedPaths.add(entry.path);
+      if (entry.oldPath) pathArgs.push(entry.oldPath);
+      pathArgs.push(entry.path);
+    }
+    const diffArgs = targetRef
+      ? ['diff', '--no-ext-diff', '--no-color', '-M', '-U3', targetRef, '--', ...pathArgs]
+      : ['diff', '--no-ext-diff', '--no-color', '-M', '--cached', '-U3', '--', ...pathArgs];
+    const diffRes = runGitSafe(repoPath, diffArgs);
+    if (diffRes.ok && diffRes.stdout) {
+      for (const [p, diffText] of splitBatchedGitDiff(diffRes.stdout, expectedPaths).entries()) {
+        result.set(p, diffText);
+      }
+    }
+  }
+
+  return result;
+}
+
 function packSingleRepo(
   repo: WorkspaceRepo,
   options: Required<Omit<ContextPackOptions, 'baseRef'>> & { baseRef?: string },
@@ -630,6 +769,9 @@ function packSingleRepo(
   const excluded: ExcludedFileEntry[] = [];
   const packed: PackedDiffFile[] = [];
 
+  const nonExcludedEntries: RawChangedFile[] = [];
+  const trackedDiffCandidates: RawChangedFile[] = [];
+
   for (const entry of rawChanged) {
     // Check BOTH current path and oldPath (on `git mv`) so renaming a secret/key file never leaks its deleted lines
     const exclusionReason =
@@ -644,7 +786,20 @@ function packSingleRepo(
       });
       continue;
     }
+    nonExcludedEntries.push(entry);
+    if (!isGeneratedFilename(entry.path) && entry.status !== 'untracked') {
+      trackedDiffCandidates.push(entry);
+    }
+  }
 
+  // Batch tracked diffs into 1 git invocation per <=80 paths (drastically faster on Windows)
+  const batchedTrackedDiffs = collectBatchedTrackedDiffs(
+    repo.path,
+    targetRef,
+    trackedDiffCandidates,
+  );
+
+  for (const entry of nonExcludedEntries) {
     const absPath = path.join(repo.path, entry.path);
 
     // Fast path for filename-matched generated files (`*.pb.go`, `*_pb2.py`, etc.):
@@ -746,13 +901,15 @@ function packSingleRepo(
       continue;
     }
 
-    // Tracked file diff
-    const pathArgs = entry.oldPath ? [entry.oldPath, entry.path] : [entry.path];
-    const diffArgs = targetRef
-      ? ['diff', '--no-ext-diff', '--no-color', '-M', '-U3', targetRef, '--', ...pathArgs]
-      : ['diff', '--no-ext-diff', '--no-color', '-M', '--cached', '-U3', '--', ...pathArgs];
-    const diffRes = runGitSafe(repo.path, diffArgs);
-    const rawDiff = diffRes.stdout.trimEnd();
+    // Tracked file diff (batched lookup with safe single-file fallback)
+    let rawDiff = batchedTrackedDiffs.get(entry.path);
+    if (rawDiff === undefined) {
+      const pathArgs = entry.oldPath ? [entry.oldPath, entry.path] : [entry.path];
+      const diffArgs = targetRef
+        ? ['diff', '--no-ext-diff', '--no-color', '-M', '-U3', targetRef, '--', ...pathArgs]
+        : ['diff', '--no-ext-diff', '--no-color', '-M', '--cached', '-U3', '--', ...pathArgs];
+      rawDiff = runGitSafe(repo.path, diffArgs).stdout.trimEnd();
+    }
 
     if (/^Binary files .* differ$/m.test(rawDiff) || /^GIT binary patch$/m.test(rawDiff)) {
       packed.push({
