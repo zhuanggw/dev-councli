@@ -11,6 +11,7 @@ import type {
   AdapterInvokeOptions,
   AdapterInvokeResult,
   AdapterKind,
+  AdapterProgressEvent,
   CliAdapter,
   CliInvocationPlan,
   CliPromptPayload,
@@ -24,7 +25,11 @@ import type {
   WorkspaceInfo,
 } from '../types.js';
 import { resolveWorkspace } from '../workspace.js';
-import { agyAdapter } from './agy.js';
+import {
+  agyAdapter,
+  createAgyStreamProgressTracker,
+  inspectAgyStreamProgress,
+} from './agy.js';
 import { AdapterHttpError, invokeApiAdapter } from './api.js';
 import { claudeAdapter } from './claude.js';
 import { codexAdapter } from './codex.js';
@@ -222,6 +227,33 @@ export function createTempPromptPayload(
     pointerPrompt,
     cleanup,
   };
+}
+
+/**
+ * Writes an optional JSON Schema into the same temp directory as the prompt file
+ * for CLI adapters that support `--json-schema <file>` (e.g. `agy`), ensuring cleanup in `finally`.
+ */
+export function createTempJsonSchemaFile(
+  schema: Record<string, unknown>,
+  baseTempDir: string,
+): { filePath: string; cleanup: () => void } {
+  fs.mkdirSync(baseTempDir, { recursive: true });
+  const filename = `dev-council-schema-${process.pid}-${crypto.randomUUID()}.json`;
+  const filePath = path.join(baseTempDir, filename);
+  fs.writeFileSync(filePath, `${JSON.stringify(schema, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+
+  const cleanup = (): void => {
+    try {
+      fs.rmSync(filePath, { force: true });
+    } catch {
+      // Ignore cleanup errors
+    }
+  };
+
+  return { filePath, cleanup };
 }
 
 // ---------------------------------------------------------------------------
@@ -539,11 +571,14 @@ interface RawSubprocessOutcome {
 function executeCliPlan(
   plan: CliInvocationPlan,
   options: {
+    modelId: string;
     cwd: string;
     timeoutMs: number;
     promptFilePath: string;
     env?: NodeJS.ProcessEnv;
     signal?: AbortSignal;
+    onProgress?: (event: AdapterProgressEvent) => void;
+    heartbeatIntervalMs?: number;
   },
 ): Promise<RawSubprocessOutcome> {
   return new Promise((resolve) => {
@@ -573,6 +608,7 @@ function executeCliPlan(
     const target = resolveSpawnTarget(plan.command, plan.args, options.cwd, childEnv);
     const useStdinPipe = typeof plan.stdinText === 'string';
 
+    const startedAt = Date.now();
     let stdout = '';
     let stderr = '';
     let stdoutTruncated = false;
@@ -580,6 +616,10 @@ function executeCliPlan(
     let timedOut = false;
     let aborted = false;
     let settled = false;
+    const streamTracker =
+      plan.adapter === 'agy' && options.onProgress
+        ? createAgyStreamProgressTracker()
+        : null;
 
     const child = spawn(target.file, target.args, {
       cwd: options.cwd,
@@ -617,6 +657,42 @@ function executeCliPlan(
       terminateChildTree();
     }, options.timeoutMs);
 
+    const heartbeatMs = options.heartbeatIntervalMs ?? 15_000;
+    const heartbeatTimer =
+      options.onProgress && heartbeatMs > 0
+        ? setInterval(() => {
+            if (settled) return;
+            const elapsedMs = Date.now() - startedAt;
+            if (streamTracker) {
+              const streamInfo = streamTracker.getSummary();
+              if (streamInfo.eventCount > 0 || streamInfo.turnCount > 0) {
+                const detailParts: string[] = [`${Math.round(elapsedMs / 1000)}s elapsed`];
+                if (streamInfo.turnCount > 0) detailParts.push(`turns=${streamInfo.turnCount}`);
+                if (streamInfo.eventCount > 0) detailParts.push(`events=${streamInfo.eventCount}`);
+                if (streamInfo.lastEvent) detailParts.push(`last=${streamInfo.lastEvent}`);
+                options.onProgress!({
+                  modelId: options.modelId,
+                  adapter: plan.adapter,
+                  elapsedMs,
+                  ...(streamInfo.turnCount > 0 ? { turnCount: streamInfo.turnCount } : {}),
+                  ...(streamInfo.eventCount > 0 ? { eventCount: streamInfo.eventCount } : {}),
+                  message: `running (${detailParts.join(', ')})`,
+                });
+                return;
+              }
+            }
+            options.onProgress!({
+              modelId: options.modelId,
+              adapter: plan.adapter,
+              elapsedMs,
+              message: `running (${Math.round(elapsedMs / 1000)}s elapsed)`,
+            });
+          }, heartbeatMs)
+        : null;
+    if (heartbeatTimer && typeof heartbeatTimer.unref === 'function') {
+      heartbeatTimer.unref();
+    }
+
     const onAbort = (): void => {
       aborted = true;
       terminateChildTree();
@@ -629,12 +705,15 @@ function executeCliPlan(
     child.stdout?.on('data', (chunk: Buffer | string) => {
       if (stdoutTruncated) return;
       const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8');
+      let appended = text;
       if (stdout.length + text.length > MAX_ADAPTER_STDOUT_CHARS) {
-        stdout += text.slice(0, Math.max(0, MAX_ADAPTER_STDOUT_CHARS - stdout.length));
+        appended = text.slice(0, Math.max(0, MAX_ADAPTER_STDOUT_CHARS - stdout.length));
+        stdout += appended;
         stdoutTruncated = true;
       } else {
-        stdout += text;
+        stdout += appended;
       }
+      streamTracker?.pushChunk(appended);
     });
 
     child.stderr?.on('data', (chunk: Buffer | string) => {
@@ -655,6 +734,9 @@ function executeCliPlan(
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (heartbeatTimer) {
+        clearInterval(heartbeatTimer);
+      }
       if (options.signal) {
         options.signal.removeEventListener('abort', onAbort);
       }
@@ -1178,6 +1260,16 @@ async function invokeModelInternal(
       ? null
       : createTempPromptPayload(options.prompt, cwd, options.workspace);
 
+  const tempSchema =
+    tempPayload && options.jsonSchema && modelDef.useJsonSchema !== false
+      ? createTempJsonSchemaFile(options.jsonSchema, path.dirname(tempPayload.promptFilePath))
+      : null;
+
+  const cleanupTempFiles = (): void => {
+    tempSchema?.cleanup();
+    tempPayload?.cleanup();
+  };
+
   if (tempPayload && options.onTempFileCreated) {
     options.onTempFileCreated(tempPayload.promptFilePath);
   }
@@ -1221,13 +1313,18 @@ async function invokeModelInternal(
                 modelDef,
                 payload: tempPayload!,
                 cwd,
+                ...(options.workspace ? { workspace: options.workspace } : {}),
+                ...(tempSchema ? { jsonSchemaFilePath: tempSchema.filePath } : {}),
+                ...(options.userHome ? { userHome: options.userHome } : {}),
+                ...(options.disableDefaultAgent ? { disableDefaultAgent: true } : {}),
                 timeoutMs,
                 ...(options.env ? { env: options.env } : {}),
                 ...(options.signal ? { signal: options.signal } : {}),
+                ...(options.onProgress ? { onProgress: options.onProgress } : {}),
               });
 
-        // Clean up temporary prompt file before taking the post-run git snapshot
-        tempPayload?.cleanup();
+        // Clean up temporary prompt & schema files before taking the post-run git snapshot
+        cleanupTempFiles();
 
         const dirtyWrite = computeAudit();
         if (dirtyWrite.detected && options.failOnDirtyWrite) {
@@ -1237,6 +1334,17 @@ async function invokeModelInternal(
         const warnings: string[] = [];
         if (dirtyWrite.detected && dirtyWrite.warning) {
           warnings.push(dirtyWrite.warning);
+        }
+
+        const deniedActions = parsed.metadata?.deniedActions;
+        if (Array.isArray(deniedActions) && deniedActions.length > 0) {
+          const labels = deniedActions
+            .filter((item): item is string => typeof item === 'string' && item.trim().length > 0);
+          if (labels.length > 0) {
+            warnings.push(
+              `[AGY_DENIED_ACTIONS] Model "${options.modelId}" had headless auto-denied action(s): ${labels.join(', ')}.`,
+            );
+          }
         }
 
         return {
@@ -1256,7 +1364,7 @@ async function invokeModelInternal(
         const retriesUsed = attempts - 1;
 
         if (!retryCheck.retryable || retriesUsed >= maxRetries || options.signal?.aborted) {
-          tempPayload?.cleanup();
+          cleanupTempFiles();
 
           let finalErr = err instanceof Error ? err : new Error(String(err));
           if (!(finalErr instanceof DirtyWriteViolationError)) {
@@ -1291,7 +1399,7 @@ async function invokeModelInternal(
       }
     }
   } finally {
-    tempPayload?.cleanup();
+    cleanupTempFiles();
   }
 }
 
@@ -1300,21 +1408,33 @@ async function runSingleCliAttempt(params: {
   modelDef: ModelDefinition;
   payload: CliPromptPayload;
   cwd: string;
+  workspace?: WorkspaceInfo;
+  jsonSchemaFilePath?: string;
+  userHome?: string;
+  disableDefaultAgent?: boolean;
   timeoutMs: number;
   env?: NodeJS.ProcessEnv;
   signal?: AbortSignal;
+  onProgress?: (event: AdapterProgressEvent) => void;
 }) {
   const cliAdapter = getCliAdapter(params.modelDef.adapter as Exclude<AdapterKind, 'api'>);
   const plan = cliAdapter.buildInvocation(params.modelDef, params.payload, {
     cwd: params.cwd,
+    ...(params.workspace ? { workspace: params.workspace } : {}),
+    timeoutMs: params.timeoutMs,
+    ...(params.jsonSchemaFilePath ? { jsonSchemaFilePath: params.jsonSchemaFilePath } : {}),
+    ...(params.userHome ? { userHome: params.userHome } : {}),
+    ...(params.disableDefaultAgent ? { disableDefaultAgent: true } : {}),
   });
 
   const outcome = await executeCliPlan(plan, {
+    modelId: params.modelId,
     cwd: params.cwd,
     timeoutMs: params.timeoutMs,
     promptFilePath: params.payload.promptFilePath,
     ...(params.env ? { env: params.env } : {}),
     ...(params.signal ? { signal: params.signal } : {}),
+    ...(params.onProgress ? { onProgress: params.onProgress } : {}),
   });
 
   if (outcome.aborted) {
@@ -1328,8 +1448,22 @@ async function runSingleCliAttempt(params: {
   }
 
   if (outcome.timedOut) {
+    let diagSuffix = '';
+    if (plan.adapter === 'agy' && outcome.stdout.trim().length > 0) {
+      const streamInfo = inspectAgyStreamProgress(outcome.stdout);
+      const parts: string[] = [];
+      if (streamInfo.eventCount > 0) parts.push(`events=${streamInfo.eventCount}`);
+      if (streamInfo.turnCount > 0) parts.push(`turns=${streamInfo.turnCount}`);
+      if (streamInfo.lastEvent) parts.push(`last=${streamInfo.lastEvent}`);
+      if (streamInfo.deniedActions.length > 0) {
+        parts.push(`denied=${streamInfo.deniedActions.join(',')}`);
+      }
+      if (parts.length > 0) {
+        diagSuffix = ` (stream diagnostics: ${parts.join(', ')})`;
+      }
+    }
     throw new CliSubprocessError({
-      message: `[${plan.adapter}:TIMEOUT] Model "${params.modelId}" timed out after ${Math.round(params.timeoutMs / 1000)}s.`,
+      message: `[${plan.adapter}:TIMEOUT] Model "${params.modelId}" timed out after ${Math.round(params.timeoutMs / 1000)}s.${diagSuffix}`,
       exitCode: outcome.exitCode,
       stdout: outcome.stdout,
       stderr: outcome.stderr,
@@ -1425,6 +1559,9 @@ export async function runModelsParallel(
             cwd,
             config,
             ...(options.workspace ? { workspace: options.workspace } : {}),
+            ...(options.jsonSchema ? { jsonSchema: options.jsonSchema } : {}),
+            ...(options.userHome ? { userHome: options.userHome } : {}),
+            ...(options.disableDefaultAgent ? { disableDefaultAgent: true } : {}),
             ...(options.timeoutSec !== undefined ? { timeoutSec: options.timeoutSec } : {}),
             ...(options.maxRetries !== undefined ? { maxRetries: options.maxRetries } : {}),
             ...(options.retryBaseDelayMs !== undefined
@@ -1436,6 +1573,7 @@ export async function runModelsParallel(
             ...(options.env ? { env: options.env } : {}),
             ...(options.signal ? { signal: options.signal } : {}),
             ...(options.onRetry ? { onRetry: options.onRetry } : {}),
+            ...(options.onProgress ? { onProgress: options.onProgress } : {}),
           },
           { skipDirtyWriteAudit: true },
         );

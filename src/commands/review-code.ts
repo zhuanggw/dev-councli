@@ -7,13 +7,15 @@ import { loadConfig } from '../config.js';
 import { buildContextPack } from '../context-pack.js';
 import { runFastGates } from '../fast-gates.js';
 import { atomicWriteFileSync } from '../paths.js';
-import { buildCodeReviewPrompt } from '../prompts.js';
+import { buildCodeReviewPrompt, formatGateFailureOutput } from '../prompts.js';
 import {
   mergeCodeReviews,
   parseCodeReviewOutput,
   renderCodeReviewMarkdown,
 } from '../review-parser.js';
+import { CODE_REVIEW_JSON_SCHEMA } from '../schemas.js';
 import {
+  appendTaskTelemetry,
   ensureTask,
   getCodeReviewRunsDir,
   loadEffectiveDesignSpec,
@@ -24,6 +26,7 @@ import {
 import {
   CliExitError,
   TASK_ARTIFACTS,
+  type AdapterProgressEvent,
   type CachedCodeReviewRun,
   type ContextPack,
   type ParsedCodeReview,
@@ -216,8 +219,11 @@ export function registerReviewCodeCommand(program: Command): void {
           process.stdout.write(`Fast gates failed for task "${manifest.id}": ${gatesReport.summary}\n`);
           for (const res of gatesReport.results.filter((r) => r.status === 'failed')) {
             process.stdout.write(`  - [${res.repoName}] ${res.tool}: ${res.summary}\n`);
-            if (res.stderr.trim()) {
-              process.stdout.write(`    ${res.stderr.trim().split(/\r?\n/).slice(0, 6).join('\n    ')}\n`);
+            const failureOutput = formatGateFailureOutput(res);
+            if (failureOutput) {
+              process.stdout.write(
+                `    ${failureOutput.split(/\r?\n/).slice(0, 20).join('\n    ')}\n`,
+              );
             }
           }
           process.stdout.write(
@@ -313,12 +319,19 @@ export function registerReviewCodeCommand(program: Command): void {
         retryPrefixParts.push('--base', opts.base);
       }
 
+      const promptCharsByModel = new Map<string, number>();
+      const onProgress = opts.json
+        ? undefined
+        : (ev: AdapterProgressEvent): void => {
+            process.stderr.write(`[council] review-code ${ev.modelId}: ${ev.message}\n`);
+          };
+
       // Step 3: Parallel Read-Only Multi-Model Execution
       const parallelReport = await runModelsParallel({
         modelIds: configuredReviewers,
         onlyModel: opts.only,
-        prompt: (modelId) =>
-          buildCodeReviewPrompt({
+        prompt: (modelId) => {
+          const prompt = buildCodeReviewPrompt({
             manifest,
             workspace,
             contextPack,
@@ -326,13 +339,40 @@ export function registerReviewCodeCommand(program: Command): void {
             designMarkdown,
             decisionsMarkdown,
             reviewerModelId: modelId,
-          }).prompt,
+          }).prompt;
+          promptCharsByModel.set(modelId, prompt.length);
+          return prompt;
+        },
         cwd: workspace.rootDir,
         workspace,
         config,
+        jsonSchema: CODE_REVIEW_JSON_SCHEMA,
         retryCommandPrefix: retryPrefixParts.join(' '),
         ...(timeoutSec !== undefined ? { timeoutSec } : {}),
+        ...(onProgress ? { onProgress } : {}),
       });
+
+      // Always record failed run telemetry (even when all models fail)
+      for (const failed of parallelReport.failed) {
+        appendTaskTelemetry(workspace.rootDir, manifest.id, {
+          version: 1,
+          timestamp: new Date().toISOString(),
+          taskId: manifest.id,
+          command: 'review-code',
+          modelId: failed.modelId,
+          adapter: failed.adapter,
+          model: failed.model,
+          ok: false,
+          durationMs: failed.durationMs,
+          attempts: failed.attempts,
+          ...(promptCharsByModel.has(failed.modelId)
+            ? { promptChars: promptCharsByModel.get(failed.modelId)! }
+            : {}),
+          contextChars: contextPack.stats.totalChars,
+          error: failed.error,
+          retryable: failed.retryable,
+        });
+      }
 
       if (parallelReport.succeeded.length === 0) {
         const errorDetail = parallelReport.failed
@@ -345,10 +385,35 @@ export function registerReviewCodeCommand(program: Command): void {
       }
 
       const freshParsedByModel = new Map<string, ParsedCodeReview>();
+      const perModelRuntimeWarnings: string[] = [];
 
       for (const res of parallelReport.succeeded) {
+        perModelRuntimeWarnings.push(...res.warnings);
         const parsed = parseCodeReviewOutput(res.output, res.modelId);
         freshParsedByModel.set(res.modelId, parsed);
+        const promptChars = promptCharsByModel.get(res.modelId);
+
+        appendTaskTelemetry(workspace.rootDir, manifest.id, {
+          version: 1,
+          timestamp: new Date().toISOString(),
+          taskId: manifest.id,
+          command: 'review-code',
+          modelId: res.modelId,
+          adapter: res.adapter,
+          model: res.model,
+          ok: true,
+          durationMs: res.durationMs,
+          attempts: res.attempts,
+          ...(promptChars !== undefined ? { promptChars } : {}),
+          contextChars: contextPack.stats.totalChars,
+          ...(res.usage ? { usage: res.usage } : {}),
+          ...(res.metadata ? { metadata: res.metadata } : {}),
+          extractStrategy: parsed.extractStrategy,
+          parseFallback: parsed.parseFallback,
+          ...(parsed.repairedEscapesCount ? { repairedEscapesCount: parsed.repairedEscapesCount } : {}),
+          dirtyWriteDetected: res.dirtyWrite.detected,
+        });
+
         // Avoid polluting team cache when running an ad-hoc out-of-band model with --no-merge-cache
         if (opts.mergeCache !== false || activeReviewerSet.has(res.modelId)) {
           writeCachedCodeReviewRun(runsDir, {
@@ -362,6 +427,10 @@ export function registerReviewCodeCommand(program: Command): void {
             createdAt: new Date().toISOString(),
             durationMs: res.durationMs,
             attempts: res.attempts,
+            ...(promptChars !== undefined ? { promptChars } : {}),
+            contextChars: contextPack.stats.totalChars,
+            ...(res.usage ? { usage: res.usage } : {}),
+            ...(res.metadata ? { metadata: res.metadata } : {}),
             dirtyWriteDetected: res.dirtyWrite.detected,
             warnings: res.warnings,
             parsed,
@@ -423,7 +492,12 @@ export function registerReviewCodeCommand(program: Command): void {
       }
 
       const merged = mergeCodeReviews(orderedReviews);
-      const allWarnings = [...parallelReport.warnings, ...cacheWarnings, ...merged.warnings];
+      const allWarnings = [
+        ...parallelReport.warnings,
+        ...perModelRuntimeWarnings,
+        ...cacheWarnings,
+        ...merged.warnings,
+      ];
       const mergedWithWarnings = {
         ...merged,
         warnings: Array.from(new Set(allWarnings)),
@@ -453,6 +527,14 @@ export function registerReviewCodeCommand(program: Command): void {
         },
       });
 
+      const runMetrics = parallelReport.succeeded.map((r) => ({
+        modelId: r.modelId,
+        durationMs: r.durationMs,
+        attempts: r.attempts,
+        ...(r.usage ? { usage: r.usage } : {}),
+        ...(r.metadata ? { metadata: r.metadata } : {}),
+      }));
+
       if (opts.json) {
         process.stdout.write(
           `${JSON.stringify(
@@ -463,6 +545,7 @@ export function registerReviewCodeCommand(program: Command): void {
               gates: gatesReport,
               contextStats: contextPack.stats,
               modelsExecuted: parallelReport.succeeded.map((s) => s.modelId),
+              runMetrics,
               mergedFromCacheModels,
               failedModels: parallelReport.failed,
               retryHints: parallelReport.retryHints,
@@ -479,9 +562,21 @@ export function registerReviewCodeCommand(program: Command): void {
       process.stdout.write(`Code review completed for task "${manifest.id}"\n`);
       process.stdout.write(`  Fast Gates:    ${gatesReport.summary}\n`);
       process.stdout.write(
-        `  Context Pack:  ${contextPack.stats.includedFiles} file(s), ${contextPack.stats.highRiskFiles} high-risk\n`,
+        `  Context Pack:  ${contextPack.stats.includedFiles} file(s), ${contextPack.stats.highRiskFiles} high-risk (${contextPack.stats.totalChars} chars)\n`,
       );
       process.stdout.write(`  Models Merged: ${mergedWithWarnings.models.join(', ')}\n`);
+      if (runMetrics.length > 0) {
+        const timingLine = runMetrics
+          .map((m) => {
+            const parts: string[] = [`${(m.durationMs / 1000).toFixed(1)}s`];
+            const turns = m.metadata?.numTurns;
+            if (typeof turns === 'number') parts.push(`turns=${turns}`);
+            if (m.usage?.totalTokens !== undefined) parts.push(`tokens=${m.usage.totalTokens}`);
+            return `${m.modelId} (${parts.join(', ')})`;
+          })
+          .join(', ');
+        process.stdout.write(`  Run Metrics:   ${timingLine}\n`);
+      }
       if (mergedFromCacheModels.length > 0) {
         process.stdout.write(`  Cache Merged:  ${mergedFromCacheModels.join(', ')}\n`);
       }

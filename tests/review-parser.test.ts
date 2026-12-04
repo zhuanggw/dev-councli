@@ -6,11 +6,13 @@ import { extractChecklistMarkdownFromAiOutput } from '../src/commands/checklist.
 import { getUserPromptsDir } from '../src/paths.js';
 import {
   buildDesignReviewPrompt,
+  formatGateFailureOutput,
   loadTemplate,
   renderChecklistSkeleton,
   renderTemplate,
   resolveBuiltinTemplatesDir,
   TEMPLATE_NAMES,
+  truncateDesignSpecPreservingEdges,
 } from '../src/prompts.js';
 import {
   extractJsonFromOutput,
@@ -21,7 +23,9 @@ import {
   renderCodeReviewMarkdown,
   renderDesignReviewMarkdown,
   renderGradedAssumptionsSection,
+  repairInvalidJsonEscapes,
 } from '../src/review-parser.js';
+import { isFallbackCorruptedDesignArtifact, loadEffectiveDesignSpec } from '../src/task.js';
 
 describe('Milestone 4: Prompt Templates & Path Traversal Protection', () => {
   let tmpRoot: string;
@@ -717,3 +721,218 @@ describe('Milestone 4: Consensus Upgrade Deduplication, [P0 跨仓契约冲突] 
     expect(builtPrompt.prompt).toContain('[REDACTED_GITHUB_TOKEN]');
   });
 });
+
+describe('P0: JSON Escape Repair, Fallback Safety, Judge Baseline Auto-Composition & Gate Output', () => {
+  it('repairs invalid single-backslash JSON escapes (Markdown \\|, regex \\d, Windows paths) without breaking valid RFC 8259 escapes', () => {
+    // Raw model JSON containing invalid escapes (`\|`, `\d`, `\s`, `\.`, `\S`, `\p`) alongside valid `\"`, `\\|`, `\n`, `\u4e2d`
+    const rawWithInvalidEscapes =
+      '{\n' +
+      '  "verdict": "approve",\n' +
+      '  "summary": "中文\\u4e2d 通道类型 \\"qq\\" \\| \\"wechat\\"；保留合法 \\\\| 与换行\\n以及正则 \\\\d+ 和误转义 \\d+ \\s+",\n' +
+      '  "fatal_contradiction": false,\n' +
+      '  "fatal_reason": "",\n' +
+      '  "assumptions": [\n' +
+      '    {\n' +
+      '      "id": "A1",\n' +
+      '      "impact": "architectural",\n' +
+      '      "question": "路径 .\\.venv\\Scripts\\pytest.exe 是否生效？",\n' +
+      '      "defaultChoice": "生效",\n' +
+      '      "rationale": "本地虚拟环境优先"\n' +
+      '    }\n' +
+      '  ],\n' +
+      '  "findings": [],\n' +
+      '  "implementation_notes": ["遵循配额回滚顺序"]\n' +
+      '}';
+
+    // Confirm raw string fails native JSON.parse
+    expect(() => JSON.parse(rawWithInvalidEscapes)).toThrow();
+
+    const repairRes = repairInvalidJsonEscapes(rawWithInvalidEscapes);
+    expect(repairRes.repairedCount).toBeGreaterThanOrEqual(5);
+
+    const parsed = parseDesignReviewOutput(rawWithInvalidEscapes, 'agy-neon');
+    expect(parsed.parseFallback).toBe(false);
+    expect(parsed.repairedEscapesCount).toBeGreaterThanOrEqual(5);
+    expect(parsed.verdict).toBe('approve');
+    expect(parsed.summary).toContain('中文中');
+    expect(parsed.summary).toContain('"qq" \\| "wechat"');
+    expect(parsed.summary).toContain('保留合法 \\| 与换行\n');
+    expect(parsed.assumptions).toHaveLength(1);
+    expect(parsed.assumptions[0]!.question).toContain('\\.venv\\Scripts\\pytest.exe');
+    expect(parsed.warnings.some((w) => w.includes('[JSON_ESCAPE_REPAIRED]'))).toBe(true);
+  });
+
+  it('never renders false-positive "no unconfirmed assumptions" on JSON_PARSE_FALLBACK and preserves task.json assumptions', () => {
+    const brokenJudge = parseDesignReviewOutput('{"verdict": "approve", "assumptions": [TRUNCATED', 'agy-opus');
+    expect(brokenJudge.parseFallback).toBe(true);
+
+    const merged = mergeDesignReviews([brokenJudge], 'judge');
+    const rendered = renderDesignReviewMarkdown(merged, {
+      taskId: 'task-02',
+      taskTitle: 'Quota Limit',
+      inputFilename: '03-design-v2.md',
+      preservedAssumptions: [
+        {
+          id: 'A1',
+          impact: 'architectural',
+          question: '配额是否跨通道按 tenant 汇总？',
+          defaultChoice: '按 tenant 汇总',
+          rationale: '避免分通道绕过限额',
+        },
+      ],
+    });
+
+    expect(rendered).not.toContain('无未确认业务默认假设，可直接按方案推进');
+    expect(rendered).toContain('JSON_PARSE_FALLBACK');
+    expect(rendered).toContain('切勿误判为“无未确认假设”');
+    expect(rendered).toContain('配额是否跨通道按 tenant 汇总');
+  });
+
+  it('auto-composes verbatim baseline design doc for lightweight Judge JSON while avoiding duplication when Judge returns full spec', () => {
+    const baselineSpec = [
+      '# 03-design-v2 — 活跃配额方案',
+      '',
+      '## 1. 数据表与迁移',
+      '新增 `quota_limit` 列，默认值 1000。'.repeat(20),
+      '',
+      '## 2. 跨仓契约',
+      '| 字段 | 类型 | 说明 |',
+      '| --- | --- | --- |',
+      '| active_quota | int | 活跃配额上限 |',
+    ].join('\n');
+
+    // Case 1: Lightweight Judge using `final_design_summary` -> baseline auto-appended verbatim
+    const lightJudge = parseDesignReviewOutput(
+      JSON.stringify({
+        verdict: 'approve',
+        summary: '批准进入 Phase B 编码',
+        fatal_contradiction: false,
+        fatal_reason: '',
+        assumptions: [],
+        findings: [],
+        implementation_notes: ['先执行后端 migration 再发布前端'],
+        final_design_summary: '所有 Critic P0/P1 均已闭环，可直接按基线推进。',
+      }),
+      'agy-opus',
+    );
+    expect(lightJudge.parseFallback).toBe(false);
+    expect(lightJudge.finalDesignMarkdown).toContain('所有 Critic P0/P1 均已闭环');
+
+    const renderedLight = renderDesignReviewMarkdown(mergeDesignReviews([lightJudge], 'judge'), {
+      taskId: 'quota-light',
+      taskTitle: 'Quota Light',
+      inputFilename: '03-design-v2.md',
+      baselineDesignMarkdown: baselineSpec,
+      baselineSourceFilename: '03-design-v2.md',
+    });
+    expect(renderedLight).toContain('## 收敛定稿规格说明');
+    expect(renderedLight).toContain('## 定稿设计基线（来自 `03-design-v2.md`）');
+    expect(renderedLight).toContain('新增 `quota_limit` 列');
+
+    // Case 2: Legacy/verbose Judge already emitted >= 60% length full spec -> do NOT duplicate baseline
+    const verboseJudge = parseDesignReviewOutput(
+      JSON.stringify({
+        verdict: 'approve',
+        summary: '批准',
+        fatal_contradiction: false,
+        fatal_reason: '',
+        assumptions: [],
+        findings: [],
+        implementation_notes: [],
+        final_design_markdown: baselineSpec,
+      }),
+      'agy-opus',
+    );
+    const renderedVerbose = renderDesignReviewMarkdown(mergeDesignReviews([verboseJudge], 'judge'), {
+      taskId: 'quota-verbose',
+      taskTitle: 'Quota Verbose',
+      inputFilename: '03-design-v2.md',
+      baselineDesignMarkdown: baselineSpec,
+      baselineSourceFilename: '03-design-v2.md',
+    });
+    expect(renderedVerbose).not.toContain('## 定稿设计基线（来自');
+    expect(renderedVerbose).toContain('## 收敛定稿规格说明');
+  });
+
+  it('skips [JSON_PARSE_FALLBACK]-corrupted 04-design-final.md in loadEffectiveDesignSpec and falls back to clean 03-design-v2.md', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dev-council-effective-spec-'));
+    try {
+      const taskDir = path.join(tmpDir, '.dev-flow', 'task-corrupt');
+      fs.mkdirSync(taskDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(taskDir, '03-design-v2.md'),
+        '# Clean v2 Spec\n\nComplete clean design baseline.\n',
+        'utf8',
+      );
+      fs.writeFileSync(
+        path.join(taskDir, '04-design-final.md'),
+        '# Final\n\n> ⚠️ **告警**：`[JSON_PARSE_FALLBACK]` failed.\n\n## 原始模型输出（JSON 解析降级保留）\n```text\n{broken\n```\n',
+        'utf8',
+      );
+
+      expect(
+        isFallbackCorruptedDesignArtifact(
+          fs.readFileSync(path.join(taskDir, '04-design-final.md'), 'utf8'),
+        ),
+      ).toBe(true);
+      expect(
+        isFallbackCorruptedDesignArtifact(
+          fs.readFileSync(path.join(taskDir, '03-design-v2.md'), 'utf8'),
+        ),
+      ).toBe(false);
+
+      const loaded = loadEffectiveDesignSpec(tmpDir, 'task-corrupt');
+      expect(loaded).not.toBeNull();
+      expect(loaded).toContain('Complete clean design baseline');
+      expect(loaded).not.toContain('{broken');
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('formatGateFailureOutput captures stdout-only gate diagnostics (e.g. ruff check) and combines stderr + stdout', () => {
+    const ruffStdoutOnly = formatGateFailureOutput({
+      stdout: 'app/views.py:12:5: F821 Undefined name `unknown_var`\nFound 1 error.\n',
+      stderr: '',
+    });
+    expect(ruffStdoutOnly).toContain('F821 Undefined name');
+    expect(ruffStdoutOnly).toContain('Found 1 error.');
+
+    const combined = formatGateFailureOutput({
+      stderr: 'stderr line 1\nstderr line 2\n',
+      stdout: 'stdout line 1\nstdout line 2\n',
+    });
+    expect(combined.split('\n')).toEqual([
+      'stderr line 1',
+      'stderr line 2',
+      'stdout line 1',
+      'stdout line 2',
+    ]);
+
+    // Identical stderr and stdout are deduplicated
+    expect(formatGateFailureOutput({ stderr: 'same error', stdout: 'same error' })).toBe('same error');
+  });
+
+  it('truncateDesignSpecPreservingEdges keeps short specs intact and preserves both head Judge rulings and tail cross-repo contracts on long specs', () => {
+    const shortSpec = '# Short Spec\nAll details fit cleanly.';
+    expect(truncateDesignSpecPreservingEdges(shortSpec, 1000)).toBe(shortSpec);
+
+    const headBlock = '# Judge Rulings & Delta\n- P0: enforce tenant_id on all billing mutations\n';
+    const middleLines = Array.from(
+      { length: 200 },
+      (_, i) => `Middle narrative paragraph line ${i}: detailed historical background context.`,
+    ).join('\n');
+    const tailBlock =
+      '\n## Cross-Repo API Contracts & Acceptance\n| field | type |\n| seat_quota | int |\n';
+    const longSpec = `${headBlock}\n${middleLines}${tailBlock}`;
+
+    const truncated = truncateDesignSpecPreservingEdges(longSpec, 2000);
+    expect(truncated.length).toBeLessThanOrEqual(2000);
+    expect(truncated).toContain('# Judge Rulings & Delta');
+    expect(truncated).toContain('enforce tenant_id on all billing mutations');
+    expect(truncated).toContain('## Cross-Repo API Contracts & Acceptance');
+    expect(truncated).toContain('| seat_quota | int |');
+    expect(truncated).toContain('chars omitted by council to preserve both top Judge rulings and bottom contracts/acceptance');
+  });
+});
+
