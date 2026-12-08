@@ -184,7 +184,7 @@ function buildPlannedItems(params: {
     antigravity: [
       ['skill', userHome, '.gemini', 'antigravity', 'skills', 'saas-flow', 'SKILL.md'],
       ['skill', userHome, '.gemini', 'config', 'skills', 'saas-flow', 'SKILL.md'],
-      ['agent', userHome, '.gemini', 'antigravity', 'agents', 'council-reviewer.md'],
+      ['agent', userHome, '.gemini', 'config', 'agents', 'council-reviewer.md'],
     ],
     dsh: [['skill', userHome, '.dsh', 'skills', 'saas-flow', 'SKILL.md']],
     cursor: [['skill', userHome, '.cursor', 'skills', 'saas-flow', 'SKILL.md']],

@@ -52,7 +52,7 @@ council install --target cursor,claude --scope workspace
 
 | 目标工具 (`--target`) | 全局作用域 (`--scope global`，默认) | 工作区作用域 (`--scope workspace`) |
 |---|---|---|
-| `antigravity` | `~/.gemini/antigravity/skills/saas-flow/SKILL.md`<br>`~/.gemini/config/skills/saas-flow/SKILL.md`<br>`~/.gemini/antigravity/agents/council-reviewer.md` | `<root>/.agents/skills/saas-flow/SKILL.md`<br>`<root>/.agents/agents/council-reviewer.md` |
+| `antigravity` | `~/.gemini/antigravity/skills/saas-flow/SKILL.md`<br>`~/.gemini/config/skills/saas-flow/SKILL.md`<br>`~/.gemini/config/agents/council-reviewer.md` | `<root>/.agents/skills/saas-flow/SKILL.md`<br>`<root>/.agents/agents/council-reviewer.md` |
 | `dsh` | `~/.dsh/skills/saas-flow/SKILL.md` | `<root>/.dsh/skills/saas-flow/SKILL.md` |
 | `cursor` | `~/.cursor/skills/saas-flow/SKILL.md` | `<root>/.cursor/skills/saas-flow/SKILL.md`<br>`<root>/.cursor/rules/saas-flow.mdc` (`alwaysApply: false`) |
 | `codex` | `${CODEX_HOME:-~/.codex}/skills/saas-flow/SKILL.md` | `<root>/.codex/skills/saas-flow/SKILL.md` |

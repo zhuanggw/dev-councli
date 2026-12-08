@@ -32,8 +32,12 @@ function isSameOrSubdir(candidate: string, parent: string): boolean {
 }
 
 /**
- * Checks whether an Antigravity agent markdown definition (e.g. `council-reviewer.md`)
- * exists in the workspace (`.agents/agents/`) or global (`~/.gemini/antigravity/agents/`) directory.
+ * Checks whether an Antigravity agent markdown definition (e.g. `council-reviewer.md` or
+ * `council-reviewer/agent.md`) exists in the workspace (`.agents/agents/`) or global
+ * (`~/.gemini/config/agents/`) directory scanned by `agy` CLI.
+ *
+ * Legacy `~/.gemini/antigravity/agents/` is intentionally excluded because `agy` CLI does not
+ * scan it; probing it would falsely attach `--agent` and fail with `unknown agent`.
  */
 export function isAgyAgentInstalled(
   agentName: string,
@@ -45,13 +49,18 @@ export function isAgyAgentInstalled(
   if (!trimmed || trimmed.includes('/') || trimmed.includes('\\') || trimmed.includes('..') || trimmed.includes('\0')) {
     return false;
   }
-  const filename = `${trimmed}.md`;
+  const flatFilename = `${trimmed}.md`;
   const candidates: string[] = [];
+  const pushAgentsDirCandidates = (agentsDir: string): void => {
+    candidates.push(path.join(agentsDir, flatFilename));
+    candidates.push(path.join(agentsDir, trimmed, 'agent.md'));
+  };
+
   if (workspace?.rootDir) {
-    candidates.push(path.join(workspace.rootDir, '.agents', 'agents', filename));
+    pushAgentsDirCandidates(path.join(workspace.rootDir, '.agents', 'agents'));
   }
-  candidates.push(path.join(cwd, '.agents', 'agents', filename));
-  candidates.push(path.join(userHome ?? os.homedir(), '.gemini', 'antigravity', 'agents', filename));
+  pushAgentsDirCandidates(path.join(cwd, '.agents', 'agents'));
+  pushAgentsDirCandidates(path.join(userHome ?? os.homedir(), '.gemini', 'config', 'agents'));
   return candidates.some((p) => isRegularFile(p));
 }
 

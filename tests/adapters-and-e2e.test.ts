@@ -527,8 +527,35 @@ describe('Milestone 3: Subscription CLI / API Adapters & Concurrent Fault-Tolera
     // Same-dir repoDir should NOT be duplicated in `--add-dir`
     expect(planWithoutAgent.args.filter((a) => a === '--add-dir')).toHaveLength(1);
 
-    // Install global `~/.gemini/antigravity/agents/council-reviewer.md` -> auto-detected
-    const globalAgentsDir = path.join(fakeHome, '.gemini', 'antigravity', 'agents');
+    // Legacy `~/.gemini/antigravity/agents/council-reviewer.md` is NOT scanned by `agy` CLI -> MUST NOT false-positive `--agent`
+    const legacyAgentsDir = path.join(fakeHome, '.gemini', 'antigravity', 'agents');
+    fs.mkdirSync(legacyAgentsDir, { recursive: true });
+    fs.writeFileSync(
+      path.join(legacyAgentsDir, 'council-reviewer.md'),
+      '---\nname: council-reviewer\n---\n',
+      'utf8',
+    );
+    const planWithOnlyLegacyAgent = agyAdapter.buildInvocation(
+      { adapter: 'agy', model: 'neon' },
+      { promptFilePath: '/tmp/p.md', pointerPrompt: 'Read /tmp/p.md' },
+      { cwd: repoDir, workspace, userHome: fakeHome },
+    );
+    expect(planWithOnlyLegacyAgent.args).not.toContain('--agent');
+
+    // Install folder-style `~/.gemini/config/agents/council-reviewer/agent.md` -> auto-detected
+    const globalAgentsDir = path.join(fakeHome, '.gemini', 'config', 'agents');
+    const nestedAgentFile = path.join(globalAgentsDir, 'council-reviewer', 'agent.md');
+    fs.mkdirSync(path.dirname(nestedAgentFile), { recursive: true });
+    fs.writeFileSync(nestedAgentFile, '---\nname: council-reviewer\n---\n', 'utf8');
+    const planWithFolderAgent = agyAdapter.buildInvocation(
+      { adapter: 'agy', model: 'neon' },
+      { promptFilePath: '/tmp/p.md', pointerPrompt: 'Read /tmp/p.md' },
+      { cwd: repoDir, workspace, userHome: fakeHome },
+    );
+    expect(planWithFolderAgent.args).toEqual(expect.arrayContaining(['--agent', 'council-reviewer']));
+    fs.rmSync(path.join(globalAgentsDir, 'council-reviewer'), { recursive: true, force: true });
+
+    // Install flat `~/.gemini/config/agents/council-reviewer.md` -> auto-detected
     fs.mkdirSync(globalAgentsDir, { recursive: true });
     fs.writeFileSync(path.join(globalAgentsDir, 'council-reviewer.md'), '---\nname: council-reviewer\n---\n', 'utf8');
 

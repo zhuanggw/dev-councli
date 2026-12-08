@@ -448,7 +448,7 @@ describe('Milestone 5: Cross-Tool Skill Installer, dist/ Asset Resolution & Read
     const expectedGlobalPaths = [
       path.join(fakeUserHome, '.gemini', 'antigravity', 'skills', 'saas-flow', 'SKILL.md'),
       path.join(fakeUserHome, '.gemini', 'config', 'skills', 'saas-flow', 'SKILL.md'),
-      path.join(fakeUserHome, '.gemini', 'antigravity', 'agents', 'council-reviewer.md'),
+      path.join(fakeUserHome, '.gemini', 'config', 'agents', 'council-reviewer.md'),
       path.join(fakeUserHome, '.dsh', 'skills', 'saas-flow', 'SKILL.md'),
       path.join(fakeUserHome, '.cursor', 'skills', 'saas-flow', 'SKILL.md'),
       path.join(fakeUserHome, '.codex', 'skills', 'saas-flow', 'SKILL.md'),
@@ -457,6 +457,9 @@ describe('Milestone 5: Cross-Tool Skill Installer, dist/ Asset Resolution & Read
     for (const p of expectedGlobalPaths) {
       expect(fs.existsSync(p)).toBe(true);
     }
+    expect(
+      fs.existsSync(path.join(fakeUserHome, '.gemini', 'antigravity', 'agents', 'council-reviewer.md')),
+    ).toBe(false);
 
     // Re-running is strictly idempotent (`unchanged: 7`, `configCreated: false`)
     const secondGlobal = runInstall({
